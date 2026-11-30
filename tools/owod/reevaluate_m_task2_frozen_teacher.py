@@ -101,6 +101,8 @@ def select_recovered_previous(student, teacher, size, previous, canonical, index
 
 
 class TeacherObserver:
+    student_fields = STUDENT_FIELDS
+
     def __init__(self, previous, rule):
         self.previous = previous
         self.rule = rule
@@ -114,18 +116,23 @@ class TeacherObserver:
         self.teacher = teacher
         return self
 
+    def capture_image(self, student, teacher, size, previous, canonical, indexed, probabilities, categories, unknown):
+        return select_recovered_previous(
+            student, teacher, size, previous, canonical, indexed, probabilities, categories, self.rule
+        )
+
     def __call__(self, postprocessor, outputs, sizes, targets, results, *, samples):
         if postprocessor.scoring != "focal":
             raise RuntimeError("The registered focal postprocessor is required")
         teacher_outputs = self.teacher(samples)
         previous = torch.as_tensor(self.previous, device=sizes.device)
         indexed = postprocessor(outputs, sizes, include_top_indices=True)
-        probabilities, categories, _ = postprocessor.candidate_scores(outputs)
+        probabilities, categories, unknown = postprocessor.candidate_scores(outputs)
         for index, (size, target, canonical, row) in enumerate(zip(sizes, targets, results, indexed, strict=True)):
-            student = {key: outputs[key][index:index + 1] for key in STUDENT_FIELDS}
+            student = {key: outputs[key][index:index + 1] for key in self.student_fields}
             teacher = {key: teacher_outputs[key][index:index + 1] for key in TEACHER_FIELDS}
-            native, candidate, receipt = select_recovered_previous(
-                student, teacher, size, previous, canonical, row, probabilities[index], categories, self.rule
+            native, candidate, receipt = self.capture_image(
+                student, teacher, size, previous, canonical, row, probabilities[index], categories, unknown[index]
             )
             self.rows.append((
                 int(target["image_id"]),

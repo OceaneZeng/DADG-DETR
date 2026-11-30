@@ -50,17 +50,23 @@ def choose(ranking, overlaps, count, fallback):
 def select_locked_unknown(postprocessor, output, size, visible, canonical):
     indexed = postprocessor(output, size.reshape(1, 2), include_top_indices=True)[0]
     probabilities, categories, unknown = postprocessor.candidate_scores(output)
+    if postprocessor.scoring != "focal":
+        raise RuntimeError("The registered focal postprocessor is required")
+    return select_from_native(output, size, visible, canonical, indexed, probabilities[0], categories, unknown[0])
+
+
+def select_from_native(output, size, visible, canonical, indexed, probabilities, categories, raw):
+    """Apply the locked rule to one row of the native postprocessor."""
     top = indexed["top_indices"]
-    if (postprocessor.scoring != "focal" or categories.tolist() != [*visible, UNKNOWN_LABEL]
+    if (categories.tolist() != [*visible, UNKNOWN_LABEL]
             or top.numel() != 50 or not torch.equal(indexed["scores"], probabilities.flatten()[top])):
         raise RuntimeError("Unexpected native postprocessor output")
     if any(not torch.equal(indexed[key], canonical[key]) for key in PREDICTION_FIELDS):
-        raise RuntimeError("Single-image and native batch postprocessing differ")
+        raise RuntimeError("Indexed and native postprocessing differ")
 
     native = {key: canonical[key].detach().cpu() for key in PREDICTION_FIELDS}
     mask = native["labels"] == UNKNOWN_LABEL
     original = (top[indexed["labels"] == UNKNOWN_LABEL] // categories.numel()).cpu()
-    raw = unknown[0]
     geometry = output["geometry_quality"][0]
     if (geometry.shape != raw.shape or not torch.isfinite(geometry).all()
             or not ((geometry >= 0) & (geometry <= 1)).all()):
