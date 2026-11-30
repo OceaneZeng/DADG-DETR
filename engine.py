@@ -233,7 +233,8 @@ def _coco_ap50_for_categories(coco_eval, category_ids) -> float:
 def evaluate(model, criterion, postprocessors, data_loader, base_ds, device, output_dir,
              owod_known_class_ids=None, owod_unknown_threshold=0.5,
              owod_previous_class_ids=None, owod_current_class_ids=None,
-             print_freq=100, owod_specification=None, include_current_stats=False):
+             print_freq=100, owod_specification=None, include_current_stats=False,
+             *, bbox_observer=None):
     if owod_known_class_ids is not None and owod_specification is None:
         raise ValueError('OWOD evaluation requires the locked author benchmark specification')
     model.eval()
@@ -291,6 +292,8 @@ def evaluate(model, criterion, postprocessors, data_loader, base_ds, device, out
 
         orig_target_sizes = torch.stack([t["orig_size"] for t in targets], dim=0)
         results = postprocessors['bbox'](outputs, orig_target_sizes)
+        if bbox_observer is not None:
+            bbox_observer(postprocessors['bbox'], outputs, orig_target_sizes, targets, results)
         if 'segm' in postprocessors.keys():
             target_sizes = torch.stack([t["size"] for t in targets], dim=0)
             results = postprocessors['segm'](results, outputs, orig_target_sizes, target_sizes)

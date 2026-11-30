@@ -365,7 +365,9 @@ def get_args_parser():
     return parser
 
 
-def main(args):
+def main(args, *, bbox_observer=None):
+    if bbox_observer is not None and not args.eval:
+        raise ValueError('The bbox observer requires evaluation mode')
     configure_run(args)
     if getattr(args, 'profile_runtime_steps', 0) < 0 or getattr(args, 'profile_runtime_warmup', 20) < 0:
         raise ValueError('Runtime profile steps and warmup must be nonnegative')
@@ -865,11 +867,11 @@ def main(args):
                                               owod_current_class_ids=args.owod_current_class_ids,
                                               owod_specification=getattr(args, "owod_evaluation", None),
                                               include_current_stats=report_screen_diagnostics,
-                                              print_freq=args.eval_print_freq)
+                                              print_freq=args.eval_print_freq, bbox_observer=bbox_observer)
         if args.output_dir:
             utils.save_on_master(coco_evaluator.coco_eval["bbox"].eval, output_dir / "eval.pth")
         stop_file_logging(file_log_state)
-        return
+        return test_stats if bbox_observer is not None else None
 
     print("Start training")
     structured_log = None
