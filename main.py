@@ -365,9 +365,11 @@ def get_args_parser():
     return parser
 
 
-def main(args, *, bbox_observer=None):
-    if bbox_observer is not None and not args.eval:
+def main(args, *, bbox_observer=None, bbox_observer_factory=None):
+    if (bbox_observer is not None or bbox_observer_factory is not None) and not args.eval:
         raise ValueError('The bbox observer requires evaluation mode')
+    if bbox_observer is not None and bbox_observer_factory is not None:
+        raise ValueError('Provide either a bbox observer or its factory')
     configure_run(args)
     if getattr(args, 'profile_runtime_steps', 0) < 0 or getattr(args, 'profile_runtime_warmup', 20) < 0:
         raise ValueError('Runtime profile steps and warmup must be nonnegative')
@@ -859,6 +861,8 @@ def main(args, *, bbox_observer=None):
             resumed_test_stats = test_stats
     
     if args.eval:
+        if bbox_observer_factory is not None:
+            bbox_observer = bbox_observer_factory(teacher_model)
         test_stats, coco_evaluator = evaluate(model, criterion, postprocessors,
                                               data_loader_val, base_ds, device, args.output_dir,
                                               owod_known_class_ids=args.owod_known_class_ids,

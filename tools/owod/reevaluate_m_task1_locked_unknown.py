@@ -98,7 +98,7 @@ class PredictionObserver:
         self.rows = []
         self.batches = 0
 
-    def __call__(self, postprocessor, outputs, sizes, targets, results):
+    def __call__(self, postprocessor, outputs, sizes, targets, results, *, samples):
         for index, (size, target, canonical) in enumerate(zip(sizes, targets, results)):
             output = {key: outputs[key][index:index + 1] for key in OUTPUT_FIELDS}
             native, candidate, selection = select_locked_unknown(
