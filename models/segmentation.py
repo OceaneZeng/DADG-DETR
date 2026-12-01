@@ -194,7 +194,7 @@ def dice_loss(inputs, targets, num_boxes):
 
 
 def sigmoid_focal_loss(inputs, targets, num_boxes, alpha: float = 0.25, gamma: float = 2, query_weights=None,
-                       double_positive_columns=None, double_negative_mask=None):
+                       double_positive_columns=None, double_negative_mask=None, positive_quality=None):
     """
     Loss used in RetinaNet for dense detection: https://arxiv.org/abs/1708.02002.
     Args:
@@ -214,6 +214,11 @@ def sigmoid_focal_loss(inputs, targets, num_boxes, alpha: float = 0.25, gamma: f
     ce_loss = F.binary_cross_entropy_with_logits(inputs, targets, reduction="none")
     p_t = prob * targets + (1 - prob) * (1 - targets)
     loss = ce_loss * ((1 - p_t) ** gamma)
+    if positive_quality is not None:
+        positive_index, quality = positive_quality
+        quality = quality.to(inputs.dtype)
+        soft_ce = F.binary_cross_entropy_with_logits(inputs[positive_index], quality, reduction='none')
+        loss[positive_index] = soft_ce * (prob[positive_index] - quality).abs().pow(gamma)
 
     if alpha >= 0:
         alpha_t = alpha * targets + (1 - alpha) * (1 - targets)

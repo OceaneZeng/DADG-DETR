@@ -255,6 +255,7 @@ class SetCriterion(nn.Module):
         self.losses = losses
         self.focal_alpha = focal_alpha
         self.active_class_ids = None
+        self.final_known_iou_quality = False
         self.register_buffer('double_weight_box_ids', None, persistent=False)
         self.register_buffer('current_low_iou_box_ids', None, persistent=False)
         self.register_buffer('double_positive_columns', None, persistent=False)
@@ -285,7 +286,7 @@ class SetCriterion(nn.Module):
         mask[..., self.previous_hard_negative_columns] = selected
         return mask
 
-    def loss_labels(self, outputs, targets, indices, num_boxes, log=True):
+    def loss_labels(self, outputs, targets, indices, num_boxes, log=True, final_decoder=False):
         """Classification loss (NLL)
         targets dicts must contain the key "labels" containing a tensor of dim [nb_target_boxes]
         """
@@ -316,10 +317,20 @@ class SetCriterion(nn.Module):
         if self.training and self.previous_hard_negative_ids is not None:
             hard_negatives = self.previous_hard_negative_mask(
                 supervised_logits, outputs['pred_boxes'], targets, indices, query_weights)
+        positive_quality = None
+        if self.training and final_decoder and self.final_known_iou_quality:
+            matched, columns = target_classes_onehot[idx].nonzero(as_tuple=True)
+            quality_index = (idx[0][matched], idx[1][matched], columns)
+            predicted = outputs['pred_boxes'][quality_index[:2]].detach().float()
+            labeled = torch.cat([t['boxes'][j] for t, (_, j) in zip(targets, indices)])[matched].float()
+            iou = box_ops.box_iou(box_ops.box_cxcywh_to_xyxy(predicted),
+                                  box_ops.box_cxcywh_to_xyxy(labeled))[0].diagonal()
+            positive_quality = quality_index, iou.clamp(0, 1)
         loss_ce = sigmoid_focal_loss(supervised_logits, target_classes_onehot, num_boxes,
                                     alpha=self.focal_alpha, gamma=2, query_weights=query_weights,
                                     double_positive_columns=positive_columns,
-                                    double_negative_mask=hard_negatives) * src_logits.shape[1]
+                                    double_negative_mask=hard_negatives,
+                                    positive_quality=positive_quality) * src_logits.shape[1]
         losses = {'loss_ce': loss_ce}
         if positive_columns is not None:
             losses['current_positive_matches'] = target_classes_onehot[..., positive_columns].sum()
@@ -459,7 +470,7 @@ class SetCriterion(nn.Module):
         # Compute all the requested losses
         losses = {}
         for loss in self.losses:
-            kwargs = {}
+            kwargs = {'final_decoder': True} if loss == 'labels' else {}
             losses.update(self.get_loss(loss, outputs, targets, indices, num_boxes, **kwargs))
 
         # In case of auxiliary losses, we repeat this process with the output of each intermediate layer.
