@@ -202,7 +202,7 @@ def main():
             raise FileExistsError(cli.output / 'comparison.json')
         args, train_data, data = get_inputs(plan, cli.fold, cli.output)
         set_seed(args.seed)
-        model, criterion, posts = build(args)
+        model, criterion, posts = build(Namespace(**{**vars(args), 'device': str(device)}))
         known = args.owod_known_class_ids
         post = posts['bbox']
         if not model.known_ids == criterion.known_ids == criterion.base.active_class_ids == post.known_ids == known:
