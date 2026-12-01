@@ -139,6 +139,8 @@ def evaluate_panel(model, post, args, name, panel, specification, device, output
     metrics = evaluate_author_benchmark(rows, data.coco, known, [], known, spec,
                                         include_current_stats=True, include_matched_ids=True)
     matched = {ann_id for ids in metrics.pop('matched_annotation_ids').values() for ann_id in ids}
+    for name_unavailable in ('u_recall', 'unknown_precision', 'wi', 'a_ose', 'h_score'):
+        metrics[name_unavailable] = None  # Only released-class annotations are in these panels.
     for ann_id, result in outcomes.items():
         result['voc_tp'] = ann_id in matched
     atomic_torch_save(rows, output / f'{name}-predictions.pt')
