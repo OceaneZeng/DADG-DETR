@@ -197,8 +197,9 @@ def prepare_model(plan, fold, visible, device):
 
 
 @torch.inference_mode()
-def score_fold(fold, model, post, dataset, entry, visible, evaluation, device, plan, selector, output):
-    evaluation = dict(evaluation, test_split='sealed_s_task1_mixed_training_source', duplicate_test_entries=0,
+def score_fold(fold, model, post, dataset, entry, visible, evaluation, device, plan, selector, output,
+               *, test_split='sealed_s_task1_mixed_training_source'):
+    evaluation = dict(evaluation, test_split=test_split, duplicate_test_entries=0,
                       image_source_ids=entry['source_ids'])
     predictions, selections = dict(native={}, candidate={}), {}
     loader = DataLoader(dataset, batch_size=1, collate_fn=collate_fn)
@@ -221,7 +222,7 @@ def score_fold(fold, model, post, dataset, entry, visible, evaluation, device, p
     result = compare(predictions, dataset, visible, evaluation, selections, plan['gate'])
     atomic_torch_save(predictions, output / f'{fold}-predictions.pt')
     return dict(result, images=len(dataset), mixed_images=entry['mixed_images'],
-                proxy_class_size_support=entry['proxy_class_size_support'])
+                proxy_class_size_support=entry.get('proxy_class_size_support'))
 
 
 def prepare_author_endpoint(plan, device):
