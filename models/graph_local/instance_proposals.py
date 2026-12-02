@@ -185,7 +185,7 @@ def small_box_extent_loss(gt, source_area, anchors, near, pred):
     return F.smooth_l1_loss(observed.log(), expected.log(), reduction="sum")
 
 
-def geometry_losses(state, targets, *, supervise_extent=False, supervise_quality=False):
+def geometry_losses(state, targets, *, supervise_extent=False, supervise_quality=False, category_weights=None):
     # Only released boxes supervise geometry. Sample close and offset anchors for quality.
     loss = state["boxes"].sum() * 0 + state["logits"].sum() * 0
     extent_loss = state["boxes"].new_zeros(())
@@ -208,13 +208,13 @@ def geometry_losses(state, targets, *, supervise_extent=False, supervise_quality
             .prod(-1)
         )
         iou = inter / (pred.detach()[..., 2:].prod(-1) + gt[:, None, 2:].prod(-1) - inter).clamp_min(1e-8)
-        loss = loss + F.l1_loss(pred[:, :1], gt[:, None], reduction="sum")
-        loss = (
-            loss
-            + F.binary_cross_entropy_with_logits(state["logits"][row, near], iou, reduction="none")
-            .mean(-1)
-            .sum()
-        )
+        quality = F.binary_cross_entropy_with_logits(state["logits"][row, near], iou, reduction="none").mean(-1)
+        if category_weights is None:
+            loss = loss + F.l1_loss(pred[:, :1], gt[:, None], reduction="sum") + quality.sum()
+        else:
+            weights = category_weights[target["labels"]].to(quality)
+            regression = F.l1_loss(pred[:, 0], gt, reduction="none").sum(-1)
+            loss = loss + (weights * regression).sum() + (weights * quality).sum()
         if supervise_extent:
             extent_loss = extent_loss + small_box_extent_loss(gt, target["source_box_area"], anchors, near, pred)
         if supervise_quality:

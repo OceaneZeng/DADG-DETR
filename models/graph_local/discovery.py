@@ -339,6 +339,17 @@ class DiscoveryCriterion(nn.Module):
         self.train_instance_projection = getattr(args, 'owod_stage', 0) == 0
         self.supervise_small_box_extent = getattr(args, 'screen_small_box_extent', False)
         self.supervise_small_box_quality = getattr(args, 'screen_small_box_quality_rank', False)
+        geometry_weights = getattr(args, 'screen_geometry_category_weights', None)
+        category_weights = None
+        if geometry_weights is not None:
+            weights = {int(category): float(value) for category, value in geometry_weights.items()}
+            if (self.instance_mode == 'legacy' or weights.keys() != set(self.known_ids)
+                    or any(not math.isfinite(value) or not .5 <= value <= 1.5 for value in weights.values())):
+                raise ValueError('Geometry weights must cover exactly the released instance classes')
+            category_weights = torch.ones(max(self.known_ids) + 1)
+            for category, value in weights.items():
+                category_weights[category] = value
+        self.register_buffer('geometry_category_weights', category_weights, persistent=False)
         if self.instance_mode != 'legacy':
             from .instance_transfer import SETTINGS
             self.weight_dict.update(loss_geometry=1., loss_instance_class=.2,
@@ -493,7 +504,8 @@ class DiscoveryCriterion(nn.Module):
                                              else scores.sum()*0)
             losses.update(geometry_losses(outputs['geometry'], targets,
                                           supervise_extent=self.supervise_small_box_extent,
-                                          supervise_quality=self.supervise_small_box_quality and self.training))
+                                          supervise_quality=self.supervise_small_box_quality and self.training,
+                                          category_weights=self.geometry_category_weights if self.training else None))
             if len(labels):
                 from .instance_transfer import paired_iou
                 gt_boxes = torch.cat([t['boxes'][g] for t, (_,g) in zip(targets, indices)])
