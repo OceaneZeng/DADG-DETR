@@ -40,6 +40,15 @@ def choose(pool, support, classes, budget, minimum, available, seed):
                         passed=len(chosen) == budget and all(count >= minimum for count in counts.values()))
 
 
+def source_hashes(root, rows, label):
+    hashes = set()
+    for index, row in enumerate(rows, 1):
+        hashes.add(file_sha256(root / row['file_name']))
+        if index % 2048 == 0 or index == len(rows):
+            print(f'{label} image hashes: {index}/{len(rows)}', flush=True)
+    return hashes
+
+
 def audit(plan, comparison, old, destination, digest):
     binding = plan['official_manifest']
     manifest_path = Path(binding['path']).resolve()
@@ -76,15 +85,33 @@ def audit(plan, comparison, old, destination, digest):
     history_sources = {source for group in history['source_ids_by_role'].values() for source in group}
     for role in old['roles'].values():
         history_sources.update(role['source_ids'])
+    historical_paths = sorted(history_sources)
+    history_hashes = set()
+    if prior_binding := plan.get('previous_masked_materialization'):
+        prior = checked(**prior_binding)
+        if (prior['state'], prior['formal'], prior['manifest_sha256'], prior['groups_disjoint_by_source_and_sha256']) != (
+                'complete', False, binding['sha256'], True):
+            raise ValueError('Changed prior masked-cohort receipt')
+        for receipt in (old, prior):
+            for role in receipt['roles'].values():
+                if not len(role['source_ids']) == len(role['image_sha256']) == role['images']:
+                    raise ValueError('Incomplete source history in cohort receipt')
+                history_sources.update(role['source_ids'])
+                history_hashes.update(role['image_sha256'])
     if not history_sources <= images.keys():
         raise ValueError('A historical Task 1 source cannot be verified against the official training role')
     author_alias = {alias(source) for source in author}
-    author_hashes = {file_sha256(root / row['file_name']) for row in author.values()}
+    author_hashes = source_hashes(root, list(author.values()), 'Author-test exclusion')
     history_alias = {alias(source) for source in history_sources}
-    history_hashes = {file_sha256(root / images[source]['file_name']) for source in sorted(history_sources)}
+    history_hashes.update(source_hashes(root, [images[source] for source in historical_paths], 'Historical'))
     print(f'Quarantined {len(author)} author-test and {len(history_sources)} documented historical sources', flush=True)
 
-    masks = dict(visible_even=order[::2], visible_odd=order[1::2])
+    masks = plan.get('masks', dict(visible_even=order[::2], visible_odd=order[1::2]))
+    if (tuple(masks) != ('visible_even', 'visible_odd')
+            or any(len(mask) != 10 or mask != [category for category in order if category in mask]
+                   for mask in masks.values())
+            or set(masks['visible_even']) | set(masks['visible_odd']) != set(order)):
+        raise ValueError('Expected complementary masks in the official M Task 1 class order')
     pools = {fold: {source for source in support if present[source] <= set(classes)} for fold, classes in masks.items()}
     used_ids, used_bytes, fingerprints = set(), set(), {}
     picks, evidence = {}, {}
@@ -121,6 +148,12 @@ def audit(plan, comparison, old, destination, digest):
     report = dict(formal=False, plan_sha256=digest, manifest_sha256=binding['sha256'], masks=masks, evidence=evidence,
                   author_test_images=len(author), documented_history_images=len(history_sources),
                   model_forwards=0, optimizer_updates=0, final_independent_qualification=False)
+    if plan.get('inventory_only'):
+        if not all(row['passed'] for row in evidence.values()):
+            return dict(report, state='blocked', reason='registered_selection_did_not_find_a_capacity_witness')
+        witnesses = {key: dict(source_ids=list(sources), image_sha256=list(sources.values()))
+                     for key, (_, sources) in picks.items()}
+        return dict(report, state='capacity_verified', witnesses=witnesses, groups_disjoint_by_source_and_sha256=True)
     if not all(row['passed'] for row in evidence.values()):
         return dict(report, state='blocked', reason='insufficient_registered_pure_source_capacity')
     roles = {}
