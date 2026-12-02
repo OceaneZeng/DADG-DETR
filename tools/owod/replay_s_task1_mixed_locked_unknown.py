@@ -97,7 +97,7 @@ def duplicate_matches(predictions, coco, visible, threshold):
     return duplicates
 
 
-def compare(predictions, dataset, visible, evaluation, selections, gate):
+def compare(predictions, dataset, visible, evaluation, selections, gate, *, score_duplicates=None):
     metrics = {arm: evaluate_author_benchmark(rows, dataset.coco, visible, [], visible, evaluation,
                                               include_current_stats=True, include_matched_ids=True)
                for arm, rows in predictions.items()}
@@ -109,8 +109,15 @@ def compare(predictions, dataset, visible, evaluation, selections, gate):
         raise ValueError('The native known metrics or unknown count changed')
     before, after = set(native[matches][-1]), set(candidate[matches][-1])
     gained, lost = sorted(after - before), sorted(before - after)
-    duplicates = {arm: duplicate_matches(rows, dataset.coco, visible, evaluation['iou_threshold'])
-                  for arm, rows in predictions.items()}
+    if score_duplicates is None:
+        duplicates = {arm: duplicate_matches(rows, dataset.coco, visible, evaluation['iou_threshold'])
+                      for arm, rows in predictions.items()}
+    else:
+        duplicates = {}
+        for arm, rows in predictions.items():
+            duplicates[arm], assigned = score_duplicates(rows, dataset.coco, set(visible), evaluation)
+            if assigned != metrics[arm][matches][-1]:
+                raise ValueError(f'Duplicate counting differs from the VOC assignments on {arm}')
     checks = dict(native_known_ap50=native['known_ap50'] >= gate['minimum_native_known_ap50'],
                   native_proxy_recall=native['u_recall'] > 0,
                   net_proxy_matches=len(after) - len(before) >= gate['minimum_net_proxy_matches'],
