@@ -123,6 +123,104 @@ def observe(model, post, dataset, cohort, device):
                     if row['first_loss_stage'] == stage}) for stage in stages}, targets=results)
 
 
+def lost_targets(rank_plan):
+    selected = {}
+    for tag, expected in rank_plan['cohorts'].items():
+        panels = []
+        for endpoint in ('increment_round50', 'finetune_round20'):
+            rows = read_json(verified(rank_plan['reports'][endpoint][tag]))['targets']
+            indexed = {(row['image_id'], row['annotation_id'], row['category']): row for row in rows}
+            if len(indexed) != len(rows):
+                raise ValueError(f'Duplicate target identities in {endpoint} {tag}')
+            panels.append(indexed)
+        increment, finetune = panels
+        if increment.keys() != finetune.keys():
+            raise ValueError(f'Endpoint rosters disagree for {tag}')
+        images = {}
+        for (image, instance, category), before in increment.items():
+            after = finetune[image, instance, category]
+            if before['typed_top50'] and not after['typed_top50'] and after['all_query_hits'][-1]:
+                images.setdefault(image, {})[instance] = category
+        if (len(images), sum(map(len, images.values()))) != (expected['images'], expected['targets']):
+            raise ValueError(f'Changed frozen readout roster for {tag}')
+        selected[tag] = images
+    return selected
+
+
+@torch.inference_mode()
+def observe_top50(model, post, dataset, cohort, images, expected_admission, device):
+    positions = [pos for pos in cohort.indices if dataset.ids[pos] in images]
+    if len(positions) != len(images):
+        raise ValueError('Loss roster contains images outside its frozen fit half')
+    results = []
+    loader = DataLoader(Subset(dataset, positions), batch_size=1, collate_fn=collate_fn)
+    for step, (samples, targets) in enumerate(loader, 1):
+        image_id = int(targets[0]['image_id'])
+        size = targets[0]['orig_size'].view(1, 2).to(device)
+        h, w = size[0].tolist()
+        output = model(samples.to(device))
+        boxes = voc_boxes(box_cxcywh_to_xyxy(output['pred_boxes'][0]) * size.new_tensor([w, h, w, h]))
+        scores, labels, _ = post.candidate_scores(output)
+        scores = scores[0]
+        labels = labels.tolist()
+        emitted = post(output, size, include_top_indices=True)[0]
+        slots = (emitted['top_indices'] // len(labels)).cpu().numpy()
+        emitted_labels = emitted['labels'].cpu().numpy()
+        cutoff = emitted['scores'][-1]
+        logits = output['pred_logits'][0][:, post.known_ids]
+        objectness = output['pred_objectness'][0].sigmoid()
+        for instance, category in sorted(images[image_id].items()):
+            ann = dataset.coco.anns[instance]
+            if ann['image_id'] != image_id or ann['category_id'] != category or category not in post.known_ids:
+                raise ValueError(f'Changed target identity for annotation {instance}')
+            ious = overlaps(np.asarray(ann['voc_bbox']), boxes)
+            hit = ious > .50
+            admitted = bool((hit[slots] & (emitted_labels == category)).any())
+            if not hit.any() or admitted != expected_admission:
+                raise ValueError(f'Frozen geometry or native admission did not reproduce for {instance}')
+            column = labels.index(category)
+            matching = torch.as_tensor(np.flatnonzero(hit), device=device)
+            best_index = scores[matching, column].argmax()
+            best_slot = matching[best_index]
+            best_score = scores[best_slot, column]
+            local_rank = (logits[matching] > logits[matching, column, None]).sum(dim=-1) + 1
+            results.append(dict(
+                annotation_id=instance, image_id=image_id, category=category, correct_top50=admitted,
+                eligible_queries=len(matching), best_local_class_rank=int(local_rank.min()),
+                best_native_query_class_rank=int(local_rank[best_index]), best_native_iou=float(ious[int(best_slot)]),
+                best_native_class_probability=float(logits[best_slot, column].sigmoid()),
+                best_native_objectness=float(objectness[best_slot]), best_native_score=float(best_score),
+                cutoff_score=float(cutoff), margin_to_top50=float(best_score - cutoff),
+                joint_rank_first=1 + int((scores > best_score).sum()), joint_rank_last=int((scores >= best_score).sum())))
+        if step == 1 or step == len(loader):
+            print(f'Inference {step}/{len(loader)} batches', flush=True)
+    return results
+
+
+def run_top50_readout(work, rank_plan, dataset, cohorts, endpoints, output):
+    images = lost_targets(rank_plan)
+    if set(images) != set(cohorts) or 2 * sum(map(len, images.values())) != rank_plan['model_forwards']:
+        raise ValueError('Changed Top-50 score readout budget')
+    device = torch.device('cuda:0')
+    work['endpoints'] = {}
+    for name, (checkpoint, config) in endpoints.items():
+        if config.discovery_scoring != 'focal' or getattr(config, 'task2_protected_refill', False):
+            raise ValueError('Expected focal scores and native joint Top-50 at both endpoints')
+        model, _ = load_detector(None, checkpoint, device)
+        model.eval()
+        post = build_discovery_postprocessor(config)
+        for tag, cohort in cohorts.items():
+            print(f'{name} {tag}', flush=True)
+            rows = observe_top50(model, post, dataset, cohort, images[tag], name == 'increment_round50', device)
+            if len(rows) != rank_plan['cohorts'][tag]['targets']:
+                raise ValueError(f'Incomplete score readout for {name} {tag}')
+            write_json(output / f'{name}-{tag}.json', rows)
+            work['endpoints'].setdefault(name, {})[tag] = dict(
+                targets=len(rows), images=len(images[tag]), local_class_rank_one=sum(r['best_local_class_rank'] == 1 for r in rows))
+            work['model_forwards'] += len(images[tag])
+        del model
+
+
 def main(*, source_commit):
     parser = ArgumentParser(description=__doc__)
     parser.add_argument('--plan', required=True)
@@ -133,6 +231,11 @@ def main(*, source_commit):
     plan = read_json(verified(dict(path=args.plan, sha256=args.plan_sha256)))
     if (plan['protocol'], plan['task'], plan['formal']) != ('m-owodb', 2, False):
         raise ValueError('Expected the registered read-only M Task 2 trace')
+    rank_plan = plan if plan.get('scope') == 'typed_top50_score_readout' else None
+    if rank_plan is not None:
+        if rank_plan['optimizer_updates'] != 0:
+            raise ValueError('Top-50 score readout does not permit updates')
+        plan = read_json(verified(rank_plan['trace_plan']))
     budget = plan['budget']
     if budget['model_forwards'] != 1024 or budget['optimizer_updates'] != 0:
         raise ValueError('Changed frozen forward budget')
@@ -151,7 +254,12 @@ def main(*, source_commit):
         dataset, cohorts, endpoints = prepare(plan)
         work = dict(state='complete', commit=source_commit, plan_sha256=args.plan_sha256, model_forwards=0,
                     optimizer_updates=0, formal=False, cohort_counts={tag: len(group) for tag, group in cohorts.items()})
-        if not args.preflight:
+        if rank_plan is not None:
+            if args.preflight:
+                work['readout_cohorts'] = {tag: len(images) for tag, images in lost_targets(rank_plan).items()}
+            else:
+                run_top50_readout(work, rank_plan, dataset, cohorts, endpoints, args.output)
+        elif not args.preflight:
             device = torch.device('cuda:0')
             all_reports = {}
             for name, (checkpoint, config) in endpoints.items():
