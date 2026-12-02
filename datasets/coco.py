@@ -29,11 +29,12 @@ import datasets.transforms as T
 
 class CocoDetection(TvCocoDetection):
     def __init__(self, img_folder, ann_file, transforms, return_masks, cache_mode=False,
-                 local_rank=0, local_size=1, proposal_file=None, source_objects=False, source_box_area=False):
+                 local_rank=0, local_size=1, proposal_file=None, source_objects=False, source_box_area=False,
+                 source_ordinary=False):
         super(CocoDetection, self).__init__(img_folder, ann_file,
                                             cache_mode=cache_mode, local_rank=local_rank, local_size=local_size)
         self._transforms = transforms
-        self.prepare = ConvertCocoPolysToMask(return_masks, source_objects, source_box_area)
+        self.prepare = ConvertCocoPolysToMask(return_masks, source_objects, source_box_area, source_ordinary)
         self.proposal_enabled = bool(proposal_file)
         self.proposal_file = str(proposal_file) if proposal_file else ''
         self._proposal_connection = None
@@ -100,10 +101,11 @@ def convert_coco_poly_to_mask(segmentations, height, width):
 
 
 class ConvertCocoPolysToMask(object):
-    def __init__(self, return_masks=False, source_objects=False, source_box_area=False):
+    def __init__(self, return_masks=False, source_objects=False, source_box_area=False, source_ordinary=False):
         self.return_masks = return_masks
         self.source_objects = source_objects
         self.source_box_area = source_box_area
+        self.source_ordinary = source_ordinary
 
     def __call__(self, image, target):
         w, h = image.size
@@ -155,6 +157,9 @@ class ConvertCocoPolysToMask(object):
         if self.source_box_area:
             box_area = torch.as_tensor([obj["bbox"][2] * obj["bbox"][3] for obj in anno], dtype=torch.float32)
             target["source_box_area"] = box_area[keep]
+        if self.source_ordinary:
+            ordinary = [not (obj.get('difficult') or obj.get('ignore')) for obj in anno]
+            target['source_ordinary'] = torch.as_tensor(ordinary, dtype=torch.bool)[keep]
         if self.return_masks:
             target["masks"] = masks
         target["image_id"] = image_id
@@ -246,6 +251,7 @@ def build(image_set, args):
         if not ann_file.is_absolute():
             ann_file = root / ann_file
     proposal_file = getattr(args, 'cat_proposals', '') if image_set == 'train' else ''
+    rank_diagnostic = bool(getattr(args, 'm_task2_rank_diagnostic_sha256', None))
     dataset = CocoDetection(img_folder, ann_file,
                             transforms=make_coco_transforms(
                                 image_set, getattr(args, 'lightweight', False),
@@ -256,5 +262,6 @@ def build(image_set, args):
                             proposal_file=proposal_file,
                             source_objects=getattr(args, "instance_mode", "legacy") != "legacy",
                             source_box_area=(getattr(args, "screen_small_box_extent", False)
-                                             or getattr(args, "screen_small_box_quality_rank", False)))
+                                             or getattr(args, "screen_small_box_quality_rank", False) or rank_diagnostic),
+                            source_ordinary=rank_diagnostic)
     return dataset

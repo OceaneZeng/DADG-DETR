@@ -185,11 +185,13 @@ def small_box_extent_loss(gt, source_area, anchors, near, pred):
     return F.smooth_l1_loss(observed.log(), expected.log(), reduction="sum")
 
 
-def geometry_losses(state, targets, *, supervise_extent=False, supervise_quality=False, category_weights=None):
+def geometry_losses(state, targets, *, supervise_extent=False, supervise_quality=False, category_weights=None,
+                    current_rank_classes=None):
     # Only released boxes supervise geometry. Sample close and offset anchors for quality.
     loss = state["boxes"].sum() * 0 + state["logits"].sum() * 0
     extent_loss = state["boxes"].new_zeros(())
-    quality_loss = state["logits"].sum() * 0 if supervise_quality else None
+    rank_current = current_rank_classes is not None
+    quality_loss = state["logits"].sum() * 0 if supervise_quality or rank_current else None
     ranked_targets = 0
     count = 0
     for row, target in enumerate(targets):
@@ -217,8 +219,14 @@ def geometry_losses(state, targets, *, supervise_extent=False, supervise_quality
             loss = loss + (weights * regression).sum() + (weights * quality).sum()
         if supervise_extent:
             extent_loss = extent_loss + small_box_extent_loss(gt, target["source_box_area"], anchors, near, pred)
-        if supervise_quality:
-            accurate = (iou > .5) & (target["source_box_area"] < 32**2)[:, None]
+        if supervise_quality or rank_current:
+            if rank_current:
+                labels = target['labels']
+                scope = (torch.isin(labels, labels.new_tensor(current_rank_classes)) & target['source_ordinary']
+                         & (target['source_box_area'] >= 32**2))
+            else:
+                scope = target['source_box_area'] < 32**2
+            accurate = (iou > .5) & scope[:, None]
             eligible = accurate.any(dim=1)
             if eligible.any():
                 quality = state.get("rank_logits", state["logits"])[row]
@@ -234,4 +242,7 @@ def geometry_losses(state, targets, *, supervise_extent=False, supervise_quality
         losses["loss_small_box_extent"] = extent_loss / max(count, 1)
     if supervise_quality:
         losses["loss_small_box_quality_rank"] = quality_loss / max(ranked_targets, 1)
+    if rank_current:
+        losses['loss_current_positive_rank'] = quality_loss / max(ranked_targets, 1)
+        losses['current_positive_rank_targets'] = state['logits'].new_tensor(ranked_targets)
     return losses

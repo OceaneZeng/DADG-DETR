@@ -373,6 +373,10 @@ def main(args, *, bbox_observer=None, bbox_observer_factory=None):
     if bbox_observer is not None and bbox_observer_factory is not None:
         raise ValueError('Provide either a bbox observer or its factory')
     configure_run(args)
+    diagnostic_extension = getattr(args, 'm_task2_rank_diagnostic_sha256', None)
+    if diagnostic_extension and (not getattr(args, 'owod_fit_diagnostic_sha256', None) or args.owod_stage != 1
+                                 or args.owod_phase != 'increment' or not args.resume or not args.skip_eval):
+        raise ValueError('The M Task 2 rank diagnostic requires an increment fit-only checkpoint')
     if getattr(args, 'profile_runtime_steps', 0) < 0 or getattr(args, 'profile_runtime_warmup', 20) < 0:
         raise ValueError('Runtime profile steps and warmup must be nonnegative')
     if args.paper_baseline == 'ew-detr' and (args.ew_current_samples <= 0 or args.ew_previous_samples < 0):
@@ -902,6 +906,12 @@ def main(args, *, bbox_observer=None, bbox_observer_factory=None):
                 raise ValueError('Discovery resume requires its saved EMA teacher')
             discovery_teacher.load_state_dict(resumed['discovery_ema'], strict=True)
     end_epoch = training_epoch_limit(args)
+    planned_epochs = args.epochs
+    if diagnostic_extension:
+        if args.start_epoch != args.epochs or end_epoch != planned_epochs:
+            raise ValueError('Expected exactly one additional round after the sealed increment fit')
+        planned_epochs += 1
+        end_epoch = planned_epochs
     last_epoch = args.start_epoch - 1
     for epoch in range(args.start_epoch, end_epoch):
         epoch_state['value'] = epoch
@@ -1047,7 +1057,7 @@ def main(args, *, bbox_observer=None, bbox_observer_factory=None):
                 'source_checkpoint': str(output_dir / 'checkpoint.pth'),
             }, output_dir / 'checkpoint_merged.pth')
             print('Merged {} LoRA linears into checkpoint_merged.pth'.format(merged_count))
-        write_training_status(output_dir, args.epochs, last_epoch, total_time,
+        write_training_status(output_dir, planned_epochs, last_epoch, total_time,
                               'checkpoint_merged.pth' if args.neighbor_scoped_lora else None)
     if last_epoch + 1 < args.epochs:
         print(f'Training paused: completed_epochs={last_epoch + 1}/{args.epochs}; '
