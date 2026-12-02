@@ -65,8 +65,11 @@ def audit(plan):
         raise ValueError('Changed sealed released training-source holdout')
     spec = dict(manifest['evaluation'], test_split='sealed_m_task1_masked_released_training_sources',
                 duplicate_test_entries=0, image_source_ids=sources)
+    candidate_arm = plan.get('candidate_arm', 'iou_quality')
+    if candidate_arm not in ('iou_quality', 'final_giou'):
+        raise ValueError('Unknown paired M Task 1 attribution arm')
     summary, lists = {}, {}
-    for arm in ('control', 'iou_quality'):
+    for arm in ('control', candidate_arm):
         inputs = plan['arms'][arm]
         endpoint = checked(**inputs['endpoint'])
         identity = endpoint['identity']
@@ -90,7 +93,7 @@ def audit(plan):
         summary[arm] = dict(metrics=metrics, prediction_roles=totals, matched_proxy=len(matched))
         lists[arm] = matched, hits
     control, control_hits = lists['control']
-    candidate, candidate_hits = lists['iou_quality']
+    candidate, candidate_hits = lists[candidate_arm]
     if control_hits.keys() != candidate_hits.keys():
         raise ValueError('Changed paired released proxy identities')
     lost, gained = control - candidate, candidate - control
