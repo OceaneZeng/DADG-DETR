@@ -57,6 +57,9 @@ def audit_roles(plan, output, plan_sha):
     eligible = {source for source in official.keys() - protected.keys() if labels[source]}
     roles = {}
     holdout_only = plan.get('holdout_only', False)
+    capacity_only = plan.get('capacity_only', False)
+    if capacity_only and not holdout_only:
+        raise ValueError('A capacity-only plan must specify the two holdout roles')
     role_order = ('panel-a', 'panel-b') if holdout_only else ('panel-a', 'panel-b', 'fit')
     if set(plan['roles']) != set(role_order):
         raise ValueError('Expected the registered M Task 1 roster roles')
@@ -77,8 +80,11 @@ def audit_roles(plan, output, plan_sha):
                         minimum_ordinary_images_per_class=minimum, insufficient_classes=insufficient,
                         excluded_source_ids=len(protected), excluded_distinct_hashes=len(occupied_hashes))
         print(f'Available disjoint training images: {len(by_digest)}/{images_needed}', flush=True)
-        if insufficient or len(by_digest) < images_needed:
-            write_json(output / 'materialization.json', dict(state='blocked', reason='insufficient_disjoint_source_capacity',
+        blocked = bool(insufficient) or len(by_digest) < images_needed
+        if capacity_only or blocked:
+            state = 'blocked' if blocked else 'capacity_measured'
+            write_json(output / 'materialization.json', dict(state=state, capacity_only=capacity_only,
+                       reason='insufficient_disjoint_source_capacity' if blocked else 'source_capacity_upper_bound_only',
                        formal=False, plan_sha256=plan_sha, manifest_sha256=manifest_pin['sha256'],
                        exclusion_sha256=plan['inputs']['exclusions']['sha256'], optimizer_updates=0,
                        model_forwards=0, capacity=capacity))
