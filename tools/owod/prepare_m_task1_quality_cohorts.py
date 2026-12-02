@@ -56,9 +56,33 @@ def audit_roles(plan, output, plan_sha):
     occupied_hashes = {file_sha256(root / row['file_name']) for row in protected.values()}
     eligible = {source for source in official.keys() - protected.keys() if labels[source]}
     roles = {}
-    role_order = ('panel-a', 'panel-b') if plan.get('holdout_only') else ('panel-a', 'panel-b', 'fit')
+    holdout_only = plan.get('holdout_only', False)
+    role_order = ('panel-a', 'panel-b') if holdout_only else ('panel-a', 'panel-b', 'fit')
     if set(plan['roles']) != set(role_order):
         raise ValueError('Expected the registered M Task 1 roster roles')
+    if holdout_only:
+        # Count distinct available bytes per class. Aliases with the same bytes
+        # can contribute at most one image to either collection of holdouts.
+        by_digest = defaultdict(set)
+        for source in sorted(eligible):
+            digest = file_sha256(root / official[source]['file_name'])
+            if digest not in occupied_hashes:
+                by_digest[digest].update(labels[source])
+        support = Counter(category for categories in by_digest.values() for category in categories)
+        images_needed = sum(plan['roles'][role]['images'] for role in role_order)
+        minimum = sum(plan['roles'][role]['min_ordinary_images_per_class'] for role in role_order)
+        insufficient = {category: support[category] for category in sorted(classes) if support[category] < minimum}
+        capacity = dict(distinct_candidate_images=len(by_digest), images_needed=images_needed,
+                        ordinary_distinct_images_by_class={category: support[category] for category in sorted(classes)},
+                        minimum_ordinary_images_per_class=minimum, insufficient_classes=insufficient,
+                        excluded_source_ids=len(protected), excluded_distinct_hashes=len(occupied_hashes))
+        print(f'Available disjoint training images: {len(by_digest)}/{images_needed}', flush=True)
+        if insufficient or len(by_digest) < images_needed:
+            write_json(output / 'materialization.json', dict(state='blocked', reason='insufficient_disjoint_source_capacity',
+                       formal=False, plan_sha256=plan_sha, manifest_sha256=manifest_pin['sha256'],
+                       exclusion_sha256=plan['inputs']['exclusions']['sha256'], optimizer_updates=0,
+                       model_forwards=0, capacity=capacity))
+            return
     for role in role_order:
         budget = plan['roles'][role]
         order = sorted(eligible, key=lambda source: (
@@ -92,6 +116,14 @@ def audit_roles(plan, output, plan_sha):
                 break
             admit(source)
         if len(picked) != budget['images'] or any(support[category] < minimum for category in classes):
+            if holdout_only:
+                write_json(output / 'materialization.json', dict(state='blocked', reason='could_not_allocate_disjoint_roles',
+                           formal=False, plan_sha256=plan_sha, manifest_sha256=manifest_pin['sha256'],
+                           exclusion_sha256=plan['inputs']['exclusions']['sha256'], optimizer_updates=0,
+                           model_forwards=0, capacity=capacity, blocked_role=role, selected=len(picked),
+                           target_images=budget['images'], available_with_matching_class=dict(availability),
+                           selected_support_by_class={category: support[category] for category in sorted(classes)}))
+                return
             raise ValueError(f'Insufficient sealed budget or class coverage: {role}')
         eligible.difference_update(picked)
         payload = subset(release, picked, classes)
