@@ -177,7 +177,11 @@ def main(*, source_commit=None):
     parser.add_argument('--plan-sha256', required=True)
     parser.add_argument('--output', type=Path, required=True)
     parser.add_argument('--preflight', action='store_true')
+    parser.add_argument('--reuse-control-commit')
+    parser.add_argument('--reuse-control-endpoint-sha256')
     cli = parser.parse_args()
+    if bool(cli.reuse_control_commit) != bool(cli.reuse_control_endpoint_sha256):
+        parser.error('Reusing a completed control requires its source commit and endpoint digest')
     plan = read_json(verified(dict(path=cli.plan, sha256=cli.plan_sha256)))
     if (plan['protocol'], plan['task'], plan['formal']) != ('m-owodb', 1, False):
         raise ValueError('Expected the registered M Task 1 classification diagnostic')
@@ -190,12 +194,15 @@ def main(*, source_commit=None):
                               or torch.cuda.get_device_name(0) != 'NVIDIA GeForce RTX 3090'):
         raise ValueError('Bind one verified idle RTX 3090 by UUID')
     commit = source_commit or subprocess.check_output(['git', 'rev-parse', 'HEAD'], text=True).strip()
+    control_commit = cli.reuse_control_commit or commit
     cli.output.mkdir(parents=True, exist_ok=True)
     with FileLock(str(cli.output / 'run.lock'), timeout=0):
         if (cli.output / 'comparison.json').exists():
             raise FileExistsError(cli.output / 'comparison.json')
         args, train, panels, spec = inputs_for(plan)
         common = dict(plan_sha256=cli.plan_sha256, commit=commit)
+        if cli.reuse_control_commit:
+            verified(dict(path=cli.output / 'control' / 'endpoint.json', sha256=cli.reuse_control_endpoint_sha256))
         reports, initial = {}, {}
         for arm in ARMS:
             arm_dir = cli.output / arm
@@ -208,10 +215,13 @@ def main(*, source_commit=None):
             if not model.known_ids == criterion.known_ids == criterion.base.active_class_ids == post.known_ids:
                 raise ValueError('Discovery and classification use different released classes')
             initial[arm] = model_fingerprint(model)
-            pin_json(cli.output / 'initialization.json', dict(**common, model_sha256=initial[arm]))
+            pin_json(cli.output / 'initialization.json', dict(plan_sha256=cli.plan_sha256, commit=control_commit,
+                                                             model_sha256=initial[arm]))
             if cli.preflight:
                 continue
-            identity = dict(**common, arm=arm, args_sha256=file_sha256(arm_dir / 'args.json'),
+            arm_commit = control_commit if arm == 'control' else commit
+            identity = dict(plan_sha256=cli.plan_sha256, commit=arm_commit,
+                            arm=arm, args_sha256=file_sha256(arm_dir / 'args.json'),
                             initialization_sha256=initial[arm])
             endpoint = arm_dir / 'endpoint.json'
             if endpoint.is_file():

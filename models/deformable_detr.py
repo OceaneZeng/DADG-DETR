@@ -320,7 +320,8 @@ class SetCriterion(nn.Module):
         positive_quality = None
         if self.training and final_decoder and self.final_known_iou_quality:
             matched, columns = target_classes_onehot[idx].nonzero(as_tuple=True)
-            quality_index = (idx[0][matched], idx[1][matched], columns)
+            batch_indices, query_indices = (indices.to(matched.device) for indices in idx)
+            quality_index = (batch_indices[matched], query_indices[matched], columns)
             predicted = outputs['pred_boxes'][quality_index[:2]].detach().float()
             labeled = torch.cat([t['boxes'][j] for t, (_, j) in zip(targets, indices)])[matched].float()
             iou = box_ops.box_iou(box_ops.box_cxcywh_to_xyxy(predicted),
