@@ -181,6 +181,62 @@ def run(plan, plan_sha, history, history_sha, coco_root, out):
                 quarantine_required_in=('increment', 'balanced_finetune'))
 
 
+def audit_fit_quarantine(plan, plan_sha):
+    binding = plan['source_manifest']
+    manifest = checked(**binding)
+    locked = checked(**plan['parent_lock'])
+    sealed = checked(**plan['sealed_holdout'])
+    if ((plan['protocol'], plan['task'], plan['formal'], manifest['schema_version'], manifest['protocol'])
+            != ('m-owodb', 2, False, 3, 'm-owodb') or locked['state'] != 'locked'
+            or locked['official_protocol_manifest']['sha256'] != binding['sha256']
+            or sealed['state'] != 'complete' or sealed['plan_sha256'] != plan['holdout_plan_sha256']
+            or set(plan['fit_inputs']) != {'increment', 'balanced_finetune'}):
+        raise ValueError('Expected the sealed Task 2 holdout and locked formal Task 1 parent')
+    manifest_path = Path(binding['path']).resolve()
+    image_root = resolve_image_root(manifest_path, manifest)
+    official = set(manifest['splits']['t2_train'])
+    labels = set(manifest['stages'][1]['active_classes'])
+    panel_aliases, panel_fingerprints, panel_sizes, folds = set(), set(), set(), {}
+    for fold, panel in sealed['folds'].items():
+        payload = checked(panel['path'], panel['sha256'])
+        source_rows = {row['owod_source_id']: row['file_name'] for row in payload['images']}
+        if (len(source_rows) != panel['images'] or set(source_rows) != set(panel['sources_and_fingerprints'])
+                or not set(source_rows) <= official or {row['category_id'] for row in payload['annotations']} != labels):
+            raise ValueError(f'Changed released holdout annotations or identities on {fold}')
+        for source, path in source_rows.items():
+            image = image_root / path
+            digest = file_sha256(image)
+            source_alias = alias(source)
+            if digest != panel['sources_and_fingerprints'][source] or source_alias in panel_aliases or digest in panel_fingerprints:
+                raise ValueError(f'Changed or repeated held-out source: {source}')
+            panel_aliases.add(source_alias)
+            panel_fingerprints.add(digest)
+            panel_sizes.add(image.stat().st_size)
+        folds[fold] = dict(images=len(source_rows), classes=len(labels),
+                           minimum_ordinary_images=min(panel['ordinary_images_by_class'].values()))
+    reports = {}
+    for phase, reference in plan['fit_inputs'].items():
+        payload = checked(reference['path'], reference['sha256'])
+        if len(payload['images']) != reference['images']:
+            raise ValueError(f'Changed fit image count for {phase}')
+        if phase == 'balanced_finetune' and reference['sha256'] != manifest['stages'][1]['sha256']['train']:
+            raise ValueError('Use the author balanced-memory annotations')
+        source_overlap, byte_overlap = [], []
+        for row in payload['images']:
+            name = row['owod_source_id']
+            image = image_root / row['file_name']
+            if alias(name) in panel_aliases:
+                source_overlap.append(name)
+            if image.stat().st_size in panel_sizes and file_sha256(image) in panel_fingerprints:
+                byte_overlap.append(name)
+        reports[phase] = dict(images=len(payload['images']), source_overlap=source_overlap, byte_overlap=byte_overlap)
+        print(f'Finished quarantine {phase}', flush=True)
+    passed = all(not row['source_overlap'] and not row['byte_overlap'] for row in reports.values())
+    return dict(state='complete' if passed else 'blocked', formal=False, plan_sha256=plan_sha,
+                holdout_sha256=plan['sealed_holdout']['sha256'], folds=folds, fit=reports,
+                passed=passed, optimizer_updates=0, model_forwards=0)
+
+
 def main():
     parser = ArgumentParser(description=__doc__)
     parser.add_argument('--plan', type=Path, required=True)
@@ -193,11 +249,15 @@ def main():
     plan = checked(args.plan, args.plan_sha256)
     history = checked(args.history, args.history_sha256)
     args.output.mkdir(parents=True, exist_ok=True)
-    result = args.output / 'materialization.json'
+    quarantine = plan.get('scope') == 'fit_quarantine_only'
+    result = args.output / ('fit-quarantine.json' if quarantine else 'materialization.json')
     with FileLock(str(args.output / 'run.lock'), timeout=0):
         if result.exists():
             raise FileExistsError(result)
-        receipt = run(plan, args.plan_sha256, history, args.history_sha256, args.coco_root, args.output)
+        if quarantine:
+            receipt = audit_fit_quarantine(plan, args.plan_sha256)
+        else:
+            receipt = run(plan, args.plan_sha256, history, args.history_sha256, args.coco_root, args.output)
         write_json(result, receipt)
         print(f'{receipt["state"]}: {result}', flush=True)
 
