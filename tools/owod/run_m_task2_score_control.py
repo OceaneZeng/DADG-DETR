@@ -7,6 +7,7 @@ from pathlib import Path
 from filelock import FileLock
 import torch
 
+from datasets import build_dataset
 from main import get_args_parser, load_local_checkpoint, main as train
 from models.ops.functions.ms_deform_attn_func import MSDA
 from tools.owod.prepare_s_task1_diagnostic_rosters import checked
@@ -46,6 +47,10 @@ def verify_commands(commands, plan_sha):
         configure_run(args)
         if args.paper_comparable_protocol or not args.skip_eval or args.owod_fit_diagnostic_sha256 != plan_sha:
             raise ValueError(f'Fit-only mode was not activated for {phase}')
+        if any(not path.is_absolute() or not path.is_file() for path in map(Path, (args.train_ann, args.val_ann))):
+            raise ValueError(f'Fit-only datasets require existing absolute annotation paths: {phase}')
+        if len(build_dataset(image_set='train', args=args)) == 0:
+            raise ValueError(f'The native {phase} training dataset is empty')
         configured[phase] = args
     checkpoint = load_local_checkpoint(configured['increment'].pretrained)
     validate_checkpoint(configured['increment'], checkpoint)

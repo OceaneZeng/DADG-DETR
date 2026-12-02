@@ -196,7 +196,7 @@ def m_task2_fit_files(manifest, official, plan_path, plan_sha256):
     files = {}
     for key, role in (('increment_train', 'increment'), ('train', 'balanced_finetune')):
         record = plan['fit_inputs'][role]
-        path = Path(record['path'])
+        path = Path(record['path']).resolve()
         if file_sha256(path) != record['sha256']:
             raise ValueError(f'Fit-only input changed: {role}')
         data, original = read_json(path), read_json(official[key])
