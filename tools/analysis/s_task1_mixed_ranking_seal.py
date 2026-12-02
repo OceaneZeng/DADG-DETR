@@ -11,7 +11,7 @@ from tools.owod.protocol import file_sha256, resolve_image_root
 from tools.owod.screening_data import write_json
 
 
-def verify_panel(witness, spec, target, present, ordinary, selected, eligible):
+def verify_panel(witness, spec, target, present, ordinary, selected, eligible, allow_mixed_visible):
     visible, proxy = set(spec['visible']), set(spec['masked_proxy'])
     visible_sources = witness['visible_sources']
     proxy_sources = {record['source_id']: record['mixed'] for record in witness['proxy_sources']}
@@ -22,8 +22,14 @@ def verify_panel(witness, spec, target, present, ordinary, selected, eligible):
             or len(sources) != len(visible_sources) + len(proxy_sources)
             or selected & sources or not sources <= eligible):
         raise ValueError('The registered cross-fold identities or role budgets changed')
-    if any(not ordinary[source] or not present[source] <= visible for source in visible_sources):
-        raise ValueError('A visible-role image is no longer pure visible')
+    mixed_visible = 0
+    for source in visible_sources:
+        counts = ordinary[source]
+        mixed = bool(present[source] & proxy)
+        if (not any(category in visible for category, _ in counts)
+                or (mixed and (not allow_mixed_visible or not any(category in proxy for category, _ in counts)))):
+            raise ValueError(f'Visible role changed for source {source}')
+        mixed_visible += mixed
     proxy_counts = Counter()
     for source, mixed in proxy_sources.items():
         counts = ordinary[source]
@@ -36,7 +42,8 @@ def verify_panel(witness, spec, target, present, ordinary, selected, eligible):
     by_class_size = {f'{category}/{size}': count for (category, size), count in proxy_counts.items()}
     if (sizes != witness['proxy_size_support'] or by_class_size != witness['proxy_class_size_support']
             or min(sizes.values()) < target['minimum_proxy_annotations_per_size_per_fold']
-            or sum(proxy_sources.values()) != witness['mixed_selected']):
+            or sum(proxy_sources.values()) != witness['mixed_selected']
+            or mixed_visible != witness.get('mixed_visible_selected', 0)):
         raise ValueError('Registered category or size support changed')
     return sources, sizes, by_class_size
 
@@ -65,9 +72,10 @@ def seal(plan, output):
     eligible = historical - exclusions
     present, ordinary = released_support(release, eligible, set(stage['classes']))
     selected, panels = set(), {}
+    allow_mixed_visible = capacity_plan.get('allow_mixed_visible_roles', False)
     for fold, spec in roster['folds'].items():
         sources, sizes, by_class_size = verify_panel(capacity['folds'][fold], spec, pure_plan['capacity_target'],
-                                                   present, ordinary, selected, eligible)
+                                                   present, ordinary, selected, eligible, allow_mixed_visible)
         selected.update(sources)
         panels[fold] = sources, sizes, by_class_size
     if len(selected) != capacity['selected_sources'] or selected & test_images.keys():
@@ -101,12 +109,15 @@ def seal(plan, output):
         source_ids = [row['owod_source_id'] for row in images]
         destination = output.parent / f'{fold}-holdout.json'
         write_json(destination, dict(release, images=images, annotations=annotations))
+        mixed_visible = capacity['folds'][fold].get('mixed_visible_selected', 0)
+        mixed_proxy = capacity['folds'][fold]['mixed_selected']
         sealed[fold] = dict(path=str(destination), sha256=file_sha256(destination), images=len(images),
                             annotations=len(annotations), source_ids=source_ids,
                             image_ids=[row['id'] for row in images],
                             image_sha256=[fingerprint_by_source[source] for source in source_ids],
                             proxy_size_support=sizes, proxy_class_size_support=by_class_size,
-                            mixed_images=capacity['folds'][fold]['mixed_selected'])
+                            mixed_images=mixed_visible + mixed_proxy, mixed_visible_images=mixed_visible,
+                            mixed_proxy_images=mixed_proxy)
     return dict(state='complete', formal=False, model_forwards=0, optimizer_updates=0, byte_sealed=True,
                 witness_images=len(selected), folds=sealed, exclusions=closure, extra_history=extra_history)
 

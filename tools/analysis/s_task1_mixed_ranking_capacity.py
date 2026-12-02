@@ -26,24 +26,31 @@ def released_support(release, eligible, classes):
     return present, ordinary
 
 
-def reserve_roles(folds, visible_quota, proxy_quota, size_minimum, order, present, ordinary):
+def reserve_roles(folds, visible_quota, proxy_quota, size_minimum, order, present, ordinary, allow_mixed_visible):
     visible_pools, proxy_pools = {}, {}
     for fold, class_mask in folds.items():
         visible, proxy = map(set, (class_mask['visible'], class_mask['masked_proxy']))
-        visible_pools[fold] = [source for source in order if present[source] <= visible and ordinary[source]]
+        visible_pools[fold] = {}
         proxy_pools[fold] = {}
         for source in order:
             counts = ordinary[source]
             proxy_counts = {key: count for key, count in counts.items() if key[0] in proxy}
-            mixed = bool(present[source] & visible)
-            if proxy_counts and (not mixed or any(category in visible for category, _ in counts)):
-                proxy_pools[fold][source] = mixed, proxy_counts
+            has_visible = any(category in visible for category, _ in counts)
+            mixed_visible = bool(present[source] & proxy)
+            mixed_proxy = bool(present[source] & visible)
+            if has_visible and (not mixed_visible or (allow_mixed_visible and proxy_counts)):
+                visible_pools[fold][source] = mixed_visible
+            if proxy_counts and (not mixed_proxy or has_visible):
+                proxy_pools[fold][source] = mixed_proxy, proxy_counts
 
     used, assignments = set(), {}
     for fold, pool in sorted(visible_pools.items(), key=lambda entry: (len(entry[1]), entry[0])):
-        chosen = [source for source in pool if source not in used][:visible_quota]
+        priority = sorted(pool, key=pool.__getitem__)
+        chosen = [source for source in priority if source not in used][:visible_quota]
         used.update(chosen)
-        assignments[fold] = dict(visible_sources=chosen, visible_pool=len(pool))
+        assignments[fold] = dict(visible_sources=chosen, visible_pool=len(pool),
+                                 pure_visible_pool=sum(not mixed for mixed in pool.values()),
+                                 mixed_visible_selected=sum(pool[source] for source in chosen))
 
     for fold, pool in sorted(proxy_pools.items(), key=lambda entry: (len(entry[1]), entry[0])):
         priority = sorted(pool, key=lambda source: pool[source][0])
@@ -107,7 +114,8 @@ def inventory(plan):
     size_minimum = target['minimum_proxy_annotations_per_size_per_fold']
     present, ordinary = released_support(release, historical - exclusions, classes)
     order = sorted(ordinary, key=lambda source: sha256(f"{plan['source_order_seed']}:{source}".encode()).digest())
-    folds, selected = reserve_roles(roster['folds'], visible_quota, proxy_quota, size_minimum, order, present, ordinary)
+    folds, selected = reserve_roles(roster['folds'], visible_quota, proxy_quota, size_minimum, order, present, ordinary,
+                                    plan.get('allow_mixed_visible_roles', False))
     root = resolve_image_root(Path(pure_plan['inputs']['manifest']['path']).resolve(), manifest)
     selected_images = {row['owod_source_id']: row['file_name'] for row in release['images']
                        if row['owod_source_id'] in selected}
