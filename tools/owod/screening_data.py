@@ -171,7 +171,49 @@ def screening_files(manifest_path, spec_path, stage):
 
 
 def experiment_files(args, stage):
+    fit = getattr(args, 'owod_fit_diagnostic', None)
+    if fit and stage == 1:
+        manifest, official = stage_files(Path(args.owod_manifest), stage)
+        _, files = m_task2_fit_files(manifest, official, *fit)
+        return manifest, files
     spec = getattr(args, 'owod_screening', '')
     if spec:
         return screening_files(Path(args.owod_manifest), Path(spec), stage)
     return stage_files(Path(args.owod_manifest), stage)
+
+
+def m_task2_fit_files(manifest, official, plan_path, plan_sha256):
+    if file_sha256(Path(plan_path)) != plan_sha256:
+        raise ValueError('The registered fit-only control plan has changed')
+    plan = read_json(Path(plan_path))
+    if (plan['protocol'], plan['task'], plan['formal'], manifest['protocol']) != ('m-owodb', 2, False, 'm-owodb'):
+        raise ValueError('Fit-only control is restricted to diagnostic M Task 2')
+    heldout = {
+        source for fold in plan['scoring_folds'].values() for source in fold['sources_and_fingerprints']
+    }
+    if len(heldout) != 384 or heldout & set(manifest['evaluation']['image_source_ids']):
+        raise ValueError('Invalid independent scoring identities')
+    files = {}
+    for key, role in (('increment_train', 'increment'), ('train', 'balanced_finetune')):
+        record = plan['fit_inputs'][role]
+        path = Path(record['path'])
+        if file_sha256(path) != record['sha256']:
+            raise ValueError(f'Fit-only input changed: {role}')
+        data, original = read_json(path), read_json(official[key])
+        sources = source_ids(data)
+        if len(sources) != len(data['images']) or len(sources) != record['images'] or sources & heldout:
+            raise ValueError(f'Fit-only image budget or scoring isolation failed: {role}')
+        if key == 'train':
+            if data != original:
+                raise ValueError('Fit-only control must retain the complete balanced memory')
+        else:
+            current = set(manifest['stages'][1]['classes'])
+            expected = subset(original, sources, current)
+            expected['categories'] = [row for row in original['categories'] if row['id'] in current]
+            for field in ('images', 'annotations', 'categories'):
+                if sorted(data[field], key=lambda row: row['id']) != sorted(expected[field], key=lambda row: row['id']):
+                    raise ValueError(f'Fit-only data must retain original author records: {field}')
+            if {row['category_id'] for row in data['annotations']} != current:
+                raise ValueError('Fit-only data is missing released Current classes')
+        files[key] = path
+    return plan, files

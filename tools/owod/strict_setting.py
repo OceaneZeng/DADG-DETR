@@ -156,6 +156,7 @@ def configure_run(args):
             and not args.pretrained and not getattr(args, 'owod_screening', '')):
         raise ValueError('Initialization audit requires a fresh full-data discovery Task 1')
     requested = bool(args.owod_manifest or args.owod_known_class_ids is not None or args.paper_baseline
+                     or getattr(args, 'owod_fit_diagnostic', None)
                      or getattr(args, 'graph_routed_adapter', False))
     if not requested:
         return
@@ -206,6 +207,31 @@ def configure_run(args):
     args.owod_max_detections = 50 if (manifest['protocol'] == 's-owodb'
                                    or getattr(args, 'owod_recipe', None) == 'ow-detr-paper') else 100
     args.paper_comparable_protocol = True
+    fit = getattr(args, 'owod_fit_diagnostic', None)
+    if fit:
+        if (args.owod_stage != 1 or args.owod_screening or args.eval or not args.skip_eval
+                or not args.owod_discovery or args.instance_mode != 'matched'
+                or args.discovery_scoring != 'focal'):
+            raise ValueError('Fit-only control requires native M Task 2 training without inline scoring')
+        from tools.owod.screening_data import m_task2_fit_files
+        plan, fit_files = m_task2_fit_files(manifest, files, *fit)
+        if plan['data_manifest']['sha256'] != args.owod_manifest_sha256:
+            raise ValueError('Fit-only control manifest differs from the plan')
+        optimization = plan['optimization']
+        duration = optimization['increment' if phase == 'increment' else 'balanced_finetune']
+        expected = (optimization['seed'], optimization['batch_per_gpu'], duration['rounds'],
+                    duration['rounds'], duration['lr'], duration['backbone_lr'], optimization['weight_decay'])
+        if (args.seed, args.batch_size, args.epochs, args.lr_drop, args.lr, args.lr_backbone, args.weight_decay) != expected:
+            raise ValueError('Fit-only control optimizer schedule differs from the plan')
+        if phase == 'increment' and (file_sha256(Path(args.pretrained)) != plan['parent']['fresh_formal_parent']['sha256']
+                or file_sha256(Path(args.graph_gnn_checkpoint)) != plan['parent']['parent_gnn']['sha256']):
+            raise ValueError('Fit-only control requires the registered Task 1 checkpoint and GNN')
+        args.owod_fit_diagnostic_sha256 = fit[1]
+        args.train_ann = str(fit_files['increment_train' if phase == 'increment' else 'train'])
+        # main constructs a validation loader even when evaluation is disabled.
+        args.val_ann = args.train_ann
+        args.paper_comparable_protocol = False
+        args.owod_evaluation = {**manifest['evaluation'], 'known_only_screening': True, 'image_source_ids': []}
     if not getattr(args, 'graph_routed_adapter', False) and not getattr(args, 'paper_baseline', ''):
         args.control_postprocess_version = 'known-sigmoid-topk-v2'
     if getattr(args, 'screen_branch_checkpoint', ''):
@@ -271,6 +297,13 @@ def validate_checkpoint(args, checkpoint, resume=False):
     if not getattr(args, 'owod_manifest', ''):
         return
     saved = checkpoint.get('args')
+    fit = getattr(args, 'owod_fit_diagnostic_sha256', None)
+    saved_fit = getattr(saved, 'owod_fit_diagnostic_sha256', None)
+    if fit != saved_fit:
+        from_registered_parent = (fit and not saved_fit and not resume and args.owod_stage == 1
+                                  and args.owod_phase == 'increment' and getattr(saved, 'owod_stage', None) == 0)
+        if not from_registered_parent:
+            raise ValueError('Cannot mix fit-only diagnostic and official checkpoints or change diagnostic plans')
     offset = getattr(args, 'discovery_pseudo_epoch_offset', 0)
     saved_offset = getattr(saved, 'discovery_pseudo_epoch_offset', 0)
     if resume:

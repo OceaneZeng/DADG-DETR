@@ -129,6 +129,8 @@ def get_args_parser():
                         help='Scale the auxiliary small-box ranking gradient into Task 1 encoder features')
     parser.add_argument('--owod-screening', default='',
                         help='Verified training-only diagnostic selection; not an official benchmark run')
+    parser.add_argument('--owod-fit-diagnostic', nargs=2, metavar=('PLAN', 'SHA256'),
+                        help='Registered M Task 2 fit-only control with separate endpoint scoring')
     parser.add_argument('--screen-branch-checkpoint', default='',
                         help='Pinned common Task 1 parent for a diagnostic Task 2 comparison only')
     parser.add_argument('--screen-no-distill', action='store_true',
