@@ -844,6 +844,14 @@ def main(args, *, bbox_observer=None, bbox_observer_factory=None):
             ]
             print('Restored optimizer groups:', optimizer_summary)
             lr_scheduler.load_state_dict(checkpoint['lr_scheduler'])
+            if diagnostic_extension:
+                from models.graph_local.instance_proposals import open_proposal_quality
+                parameters = open_proposal_quality(model_without_ddp.detr.transformer.instance_proposals)
+                reference = optimizer.param_groups[0]
+                optimizer.add_param_group(dict(params=parameters, lr=reference['lr'],
+                                               initial_lr=reference['initial_lr'], weight_decay=reference['weight_decay']))
+                print('Opened proposal quality parameters:', sum(parameter.numel() for parameter in parameters),
+                      'with fresh AdamW moments', flush=True)
             # todo: this is a hack for doing experiment that resume from checkpoint and also modify lr scheduler (e.g., decrease lr in advance).
             args.override_resumed_lr_drop = True
             if args.override_resumed_lr_drop:

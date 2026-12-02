@@ -168,6 +168,15 @@ def nearby_anchor_ids(gt, anchors, valid_ids):
     return valid_ids[distance[:, valid_ids].topk(min(16, len(valid_ids)), largest=False).indices]
 
 
+def open_proposal_quality(selector):
+    """Open only the native quality MLP after restoring the frozen Task 2 policy."""
+    parameters = list(selector.quality.parameters())
+    if any(parameter.requires_grad for parameter in parameters):
+        raise ValueError('The diagnostic parent must have frozen proposal quality parameters')
+    selector.quality.requires_grad_(True)
+    return parameters
+
+
 def small_box_extent_loss(gt, source_area, anchors, near, pred):
     small = torch.where(source_area < 32**2)[0]
     cells = near[small, :4]

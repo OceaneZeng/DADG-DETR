@@ -13,7 +13,8 @@ import torch
 from datasets import build_dataset
 from main import get_args_parser, load_local_checkpoint, main as train
 from models.graph_local.discovery import build, build_discovery_postprocessor, make_ema
-from models.graph_local.routed_adapter import install_specs
+from models.graph_local.instance_proposals import geometry_losses, open_proposal_quality
+from models.graph_local.routed_adapter import configure_trainable, install_specs
 from models.ops.functions.ms_deform_attn_func import MSDA
 from models.owod_benchmark_eval import evaluate_author_benchmark, overlaps
 from tools.analysis.m_task2_size_capacity import box_size
@@ -40,6 +41,39 @@ def arguments(command, parent, digest, arm, output):
     args.m_task2_rank_diagnostic_sha256 = digest
     args.m_task2_positive_rank = arm == 'positive_rank'
     return args
+
+
+def verify_quality_gradient(model, criterion, args):
+    selector = model.detr.transformer.instance_proposals
+    baseline = {name for name, param in model.named_parameters() if param.requires_grad}
+    parameters = open_proposal_quality(selector)
+    opened = {name for name, param in model.named_parameters() if param.requires_grad} - baseline
+    if (len(opened) != len(parameters) or selector.rank_within_level or selector.match_encoder_counts
+            or any(param.requires_grad for param in model.detr.transformer.encoder.parameters())
+            or any(param.requires_grad for param in model.detr.backbone.parameters())
+            or criterion.current_rank_classes != tuple(args.owod_current_class_ids)):
+        raise ValueError('The diagnostic requires the same frozen native encoder and the opened quality MLP')
+
+    # Exactly one assigned cell meets the IoU threshold. Other logits form the detached cutoff.
+    gt = torch.tensor([[.5, .5, .25, .25]])
+    boxes = torch.cat((gt, torch.tensor([[.1, .1, .05, .05]]).repeat(15, 1))).unsqueeze(0).requires_grad_()
+    raw = selector.logits(torch.zeros((1, 16, args.hidden_dim)), boxes)
+    cutoff_cells = raw[:, 1:] - raw[:, 1:].detach() + raw[:, :1].detach() + 1.
+    logits = torch.cat((raw[:, :1], cutoff_cells), dim=1)
+    state = dict(boxes=boxes, logits=logits, anchors=boxes.detach(), valid=torch.ones((1, 16), dtype=torch.bool),
+                 chosen=torch.zeros((1, 1), dtype=torch.long))
+    targets = [dict(labels=torch.tensor([args.owod_current_class_ids[0]]), boxes=gt,
+                    source_box_area=torch.tensor([32**2]), source_ordinary=torch.tensor([True]))]
+    results = geometry_losses(state, targets, current_rank_classes=criterion.current_rank_classes)
+    loss = results['loss_current_positive_rank']
+    grad_logits, grad_boxes, *head_grads = torch.autograd.grad(loss, [logits, boxes, *parameters], allow_unused=True)
+    norm = sum(grad.abs().sum().item() for grad in head_grads if grad is not None)
+    if (not torch.isfinite(loss) or results['current_positive_rank_targets'].item() != 1
+            or grad_logits[0, 0].item() != -1. or grad_logits[0, 1:].count_nonzero() or grad_boxes is not None
+            or not np.isfinite(norm) or norm == 0.):
+        raise ValueError('The positive margin must reach only the opened head through the eligible cell')
+    return dict(parameter_names=sorted(opened), parameters=sum(parameter.numel() for parameter in parameters),
+                quality_gradient_l1=norm, cutoff_and_box_gradients_zero=True)
 
 
 def prepare(plan, cli):
@@ -107,25 +141,33 @@ def prepare(plan, cli):
     if (args.seed != budget['seed'] or args.batch_size != budget['batch_size'] or args.paper_comparable_protocol
             or args.owod_known_class_ids != known or args.owod_current_class_ids != current or args.owod_previous_class_ids != previous
             or args.owod_max_detections != 50 or args.discovery_scoring != 'focal' or not args.skip_eval
-            or not args.graph_routed_adapter or args.owod_phase != 'increment' or args.epochs != payload['epoch'] + 1
+            or not args.graph_routed_adapter or args.graph_localization != 'frozen' or args.sgd
+            or args.owod_phase != 'increment' or args.epochs != payload['epoch'] + 1
             or args.lr_drop != payload['lr_scheduler']['step_size'] or args.train_ann != args.val_ann
             or Path(args.train_ann) != Path(plan['fit']['path']).resolve()):
         raise ValueError('Changed round-7 arguments, label order or scorer')
     data = build_dataset('train', args)
     if len(data) != budget['fit_images'] or len(data) != args.batch_size * budget['updates_per_arm']:
         raise ValueError('Changed round-7 fit and optimizer budget')
+    verification = {}
     if cli.preflight:
         args.device = 'cpu'
         model, criterion, _ = build(args)
         install_specs(model, payload['args'].graph_adapter_specs)
         model.load_state_dict(payload['model'], strict=True)
         make_ema(model).load_state_dict(payload['discovery_ema'], strict=True)
-        selector = model.detr.transformer.instance_proposals
-        if selector.rank_within_level or selector.match_encoder_counts or criterion.current_rank_classes != tuple(current):
-            raise ValueError('The loss requires the native global quality shortlist')
+        configure_trainable(model, current, known, localization=args.graph_localization)
+        model.train_discovery()
+        groups = payload['optimizer']['param_groups']
+        native_count = sum(len(group['params']) for group in groups)
+        if native_count != sum(parameter.requires_grad for parameter in model.parameters()):
+            raise ValueError('Changed native trainable set before opening the proposal quality MLP')
+        verification = verify_quality_gradient(model, criterion, args)
+        verification.update(parent_group_counts=[len(group['params']) for group in groups],
+                            quality_round7_lr=groups[0]['lr'], fresh_moments=True)
     return dict(command=command, parent=str(parent), fit_images=len(data), updates_per_arm=budget['updates_per_arm'],
                 effective_resume_lrs=[group['lr'] for group in payload['optimizer']['param_groups']],
-                ema_updates=int(payload['discovery_ema']['ema_update_count'])), root, known, previous, current, panels
+                ema_updates=int(payload['discovery_ema']['ema_update_count'])), root, known, previous, current, panels, verification
 
 
 @torch.inference_mode()
@@ -196,7 +238,8 @@ def main(*, source_commit=None):
     budget, loss = plan['optimization'], plan['treatment']
     if ((plan['protocol'], plan['task'], plan['phase'], plan['formal'], tuple(budget['arms']), budget['rounds_per_arm'],
          budget['rtx3090_count'], loss['margin_logit'], loss['coefficient'], loss['continuous_iou_strictly_above'],
-         loss['minimum_source_area']) != ('m-owodb', 2, 'increment', False, ARMS, 1, 1, .1, 1., .5, 1024)):
+         loss['minimum_source_area']) != ('m-owodb', 2, 'increment', False, ARMS, 1, 1, .1, 1., .5, 1024)
+            or 'extra_preflight' not in plan):
         raise ValueError('Expected the registered one-round positive-rank diagnostic')
     gpu = os.environ.get('CUDA_VISIBLE_DEVICES', '')
     if not cli.preflight and (not gpu.startswith('GPU-') or ',' in gpu or torch.cuda.device_count() != 1
@@ -208,14 +251,16 @@ def main(*, source_commit=None):
         target = cli.output / 'comparison.json'
         if target.exists():
             raise FileExistsError(target)
-        setup, root, known, previous, current, panels = prepare(plan, cli)
+        setup, root, known, previous, current, panels, verification = prepare(plan, cli)
         identity = dict(plan_sha256=cli.plan_sha256, commit=commit, setup=setup, model_forwards=0, optimizer_updates=0)
         preflight = cli.output / 'preflight.json'
         if cli.preflight:
-            pin_json(preflight, identity)
+            pin_json(preflight, dict(identity, quality_head=verification))
             print(f'Bound both arms to {setup["parent"]} with {setup["updates_per_arm"]} updates per arm', flush=True)
             return
-        if read_json(preflight) != identity:
+        recorded = read_json(preflight)
+        head = recorded.pop('quality_head')
+        if recorded != identity or not head['cutoff_and_box_gradients_zero'] or head['quality_gradient_l1'] <= 0:
             raise ValueError('The pair inputs differ from the completed CPU preflight')
         reports = {}
         for arm in ARMS:
@@ -231,6 +276,12 @@ def main(*, source_commit=None):
                     or saved.m_task2_positive_rank != (arm == ARMS[1]) or saved.resume != setup['parent']
                     or int(payload['discovery_ema']['ema_update_count']) != setup['ema_updates'] + setup['updates_per_arm']):
                 raise ValueError(f'Changed paired checkpoint chain: {arm}')
+            groups = payload['optimizer']['param_groups']
+            if ([len(group['params']) for group in groups[:-1]] != head['parent_group_counts']
+                    or len(groups[-1]['params']) != len(head['parameter_names'])
+                    or groups[-1]['lr'] != groups[0]['lr']
+                    or any(parameter not in payload['optimizer']['state'] for parameter in groups[-1]['params'])):
+                raise ValueError(f'Changed or inactive quality-head optimizer group: {arm}')
             status = read_json(path / 'training_complete.json')
             statistics, = [json.loads(line) for line in (path / 'metrics.jsonl').read_text(encoding='utf-8').splitlines()]
             support = statistics.get('train_current_positive_rank_targets_unscaled', 0.)
