@@ -131,6 +131,26 @@ def stage_counts(geometry):
     return summaries
 
 
+def fresh_scoring_folds(args, plan, trained):
+    fresh = checked(args.fresh_plan, args.fresh_plan_sha256)
+    locked = checked(**fresh['formal_parent_lock'])
+    quarantine = checked(**fresh['fit_quarantine'])
+    heldout = checked(**fresh['sealed_holdout'])
+    if ((fresh['protocol'], fresh['task'], fresh['formal'], fresh['scope']) != ('m-owodb', 2, False, 'fresh_native_scoring')
+            or fresh['original_fit_plan_sha256'] != args.plan_sha256
+            or fresh['training_receipt_sha256'] != args.training_receipt_sha256
+            or fresh['frozen_checkpoints'] != trained['endpoints']
+            or locked['state'] != 'locked'
+            or locked['checkpoint']['sha256'] != plan['parent']['fresh_formal_parent']['sha256']
+            or locked['official_protocol_manifest']['sha256'] != plan['data_manifest']['sha256']
+            or not quarantine['passed'] or quarantine['holdout_sha256'] != fresh['sealed_holdout']['sha256']
+            or set(quarantine['fit']) != {'increment', 'balanced_finetune'}
+            or any(row['source_overlap'] or row['byte_overlap'] for row in quarantine['fit'].values())
+            or heldout['state'] != 'complete' or set(heldout['folds']) != {'panel-a', 'panel-b'}):
+        raise ValueError('Changed locked-parent Task 2 control, heldout or fit quarantine')
+    return heldout['folds']
+
+
 def main():
     parser = ArgumentParser(description=__doc__)
     parser.add_argument('--plan', type=Path, required=True)
@@ -140,9 +160,13 @@ def main():
     parser.add_argument('--output', type=Path, required=True)
     parser.add_argument('--geometry-plan', type=Path)
     parser.add_argument('--geometry-plan-sha256')
+    parser.add_argument('--fresh-plan', type=Path)
+    parser.add_argument('--fresh-plan-sha256')
     args = parser.parse_args()
     if bool(args.geometry_plan) != bool(args.geometry_plan_sha256):
         parser.error('Geometry coverage requires its registered plan and digest')
+    if bool(args.fresh_plan) != bool(args.fresh_plan_sha256) or (args.fresh_plan and args.geometry_plan):
+        parser.error('Fresh native scoring requires its own registered plan and digest')
     plan = checked(args.plan, args.plan_sha256)
     trained = checked(args.training_receipt, args.training_receipt_sha256)
     if (plan['protocol'], plan['task'], plan['formal'], trained['formal'], trained['plan_sha256'],
@@ -164,7 +188,8 @@ def main():
     previous, current = (manifest['stages'][stage]['classes'] for stage in range(2))
     known = manifest['stages'][1]['active_classes']
     cohorts = {}
-    for tag, fold in plan['scoring_folds'].items():
+    scoring_folds = fresh_scoring_folds(args, plan, trained) if args.fresh_plan else plan['scoring_folds']
+    for tag, fold in scoring_folds.items():
         payload = checked(fold['path'], fold['sha256'])
         sources = fold['sources_and_fingerprints']
         if len(payload['images']) != 192 or {row['owod_source_id'] for row in payload['images']} != set(sources):
@@ -245,7 +270,8 @@ def main():
             raise ValueError('Unexpected prospective scoring forward count')
         write_json(destination, dict(formal=False, optimizer_updates=0, detector_forwards=forwards,
                                      plan_sha256=args.plan_sha256, training_receipt_sha256=args.training_receipt_sha256,
-                                     reports=reports, folds=folds, gate_passed=all(row['gate_passed'] for row in folds.values())))
+                                     reports=reports, folds=folds, gate_passed=all(row['gate_passed'] for row in folds.values()),
+                                     **({'fresh_plan_sha256': args.fresh_plan_sha256} if args.fresh_plan else {})))
 
 
 if __name__ == '__main__':
