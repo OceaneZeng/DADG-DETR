@@ -1,4 +1,4 @@
-"""Run the registered M Task 1 IoU-quality comparison on sealed masked folds."""
+"""Run a registered M Task 1 comparison on sealed masked folds."""
 
 from argparse import ArgumentParser, Namespace
 from collections import Counter
@@ -19,7 +19,7 @@ from tools.owod.gnn_calibration import atomic_torch_save, build_calibration_data
 from tools.owod.prepare_m_task2_score_holdout import alias
 from tools.owod.probe_formal_top50_coverage import verified, voc_boxes
 from tools.owod.protocol import file_sha256, read_json, resolve_image_root
-from tools.owod.run_m_task1_known_iou_quality import ARMS, model_fingerprint
+from tools.owod.run_m_task1_known_iou_quality import model_fingerprint
 from tools.owod.run_s_task1_fresh_reference import checked_cohort, fit, pin_json
 from tools.owod.screening_data import write_json
 from util.box_ops import box_cxcywh_to_xyxy
@@ -44,7 +44,11 @@ def inputs_for(plan, output):
         raise ValueError('Changed schema-3 M protocol or sealed roles')
     root = resolve_image_root(manifest_path, manifest)
     classes = manifest['stages'][0]['classes']
-    if plan['masks'] != dict(visible_even=classes[::2], visible_odd=classes[1::2]):
+    masks = plan['masks']
+    if (set(masks) != set(FOLDS)
+            or any(len(mask) != 10 or mask != [category for category in classes if category in mask]
+                   for mask in masks.values())
+            or set(masks['visible_even']) | set(masks['visible_odd']) != set(classes)):
         raise ValueError('Changed the registered visible and proxy class masks')
     args = Namespace(**read_json(verified(plan['base_args'])))
     budget, endpoints = plan['budget'], plan['endpoints']
@@ -162,16 +166,21 @@ def paired_result(control, candidate, gate):
 
 def run(plan, cli, commit, device):
     cohorts = inputs_for(plan, cli.output)
+    arm_names = ('control', plan.get('treatment', 'iou_quality'))
+    giou_weights = plan.get('final_giou_weights')
     checks, reports = {}, {}
     for fold, (args, train, data) in cohorts.items():
         fold_output = cli.output / fold
         fold_reports = reports[fold] = {}
         common = dict(plan_sha256=cli.plan_sha256, commit=commit, fold=fold)
-        for arm in ARMS:
+        for arm in arm_names:
             output = fold_output / arm
             enabled = arm == 'iou_quality'
             config = Namespace(**{**vars(args), 'device': 'cpu', 'output_dir': str(output)})
-            pin_json(output / 'args.json', dict(vars(config), final_known_iou_quality=enabled))
+            recorded_args = dict(vars(config), final_known_iou_quality=enabled)
+            if giou_weights is not None:
+                recorded_args['final_decoder_giou_weight'] = giou_weights[arm]
+            pin_json(output / 'args.json', recorded_args)
             set_seed(config.seed)
             model, loss, posts = build(config)
             post = posts['bbox']
@@ -179,11 +188,17 @@ def run(plan, cli, commit, device):
                     == config.owod_known_class_ids or loss.base.final_known_iou_quality):
                 raise ValueError(f'Changed loss or inference setup: {fold}/{arm}')
             loss.base.final_known_iou_quality = enabled
+            if giou_weights is not None:
+                if loss.weight_dict['loss_giou'] != giou_weights['control']:
+                    raise ValueError('Changed native final decoder GIoU weight')
+                loss.weight_dict['loss_giou'] = giou_weights[arm]
             initial = model_fingerprint(model)
             pin_json(fold_output / 'initialization.json', dict(**common, model_sha256=initial))
             identity = dict(**common, arm=arm, initialization_sha256=initial,
                             args_sha256=file_sha256(output / 'args.json'))
             arm_preflight = dict(**identity, fit_images=len(train), holdout_images=len(data), iou_quality=enabled)
+            if giou_weights is not None:
+                arm_preflight['final_decoder_giou_weight'] = loss.weight_dict['loss_giou']
             if cli.preflight:
                 pin_json(output / 'preflight.json', arm_preflight)
                 checks[f'{fold}/{arm}'] = arm_preflight
@@ -213,8 +228,8 @@ def run(plan, cli, commit, device):
         pin_json(cli.output / 'preflight.json', dict(state='complete', commit=commit, plan_sha256=cli.plan_sha256,
                                                     model_forwards=0, optimizer_updates=0, arms=checks))
     else:
-        panels = {fold: paired_result(*(arms[arm] for arm in ARMS), plan['endpoints']['gate'])
-                  for fold, arms in reports.items()}
+        panels = {fold: paired_result(*(fold_report[arm] for arm in arm_names), plan['endpoints']['gate'])
+                  for fold, fold_report in reports.items()}
         write_json(cli.output / 'comparison.json', dict(state='complete', formal=False, commit=commit,
                    plan_sha256=cli.plan_sha256, panels=panels, arms=reports, released_proxy_only=True,
                    passed=all(row['passed'] for row in panels.values())))
@@ -233,6 +248,10 @@ def main(*, source_commit=None):
     if ((plan['protocol'], plan['task'], plan['formal'], budget['arms'], budget['rounds_per_arm'],
          budget['effective_batch'], budget['optimizer_steps_per_arm']) != ('m-owodb', 1, False, 4, 8, 2, 8192)):
         raise ValueError('Expected the registered four-arm M Task 1 masked diagnostic')
+    treatment = plan.get('treatment', 'iou_quality')
+    expected_weights = {'control': 2., 'final_giou': 3.} if treatment == 'final_giou' else None
+    if treatment not in ('iou_quality', 'final_giou') or plan.get('final_giou_weights') != expected_weights:
+        raise ValueError('Changed the registered paired training treatment')
     extension = verified(dict(path=MSDA.__file__, sha256=plan['extension_sha256']))
     if extension.resolve().parent != Path.cwd():
         raise ValueError('Use the verified extension at the repository root')
