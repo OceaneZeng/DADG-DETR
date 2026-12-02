@@ -70,7 +70,7 @@ def reserve_roles(folds, visible_quota, proxy_quota, size_minimum, order, presen
     return assignments, used
 
 
-def inventory(plan):
+def provenance_inputs(plan):
     if (plan['protocol'], plan['task'], plan['formal'], plan['model_forwards'], plan['optimizer_updates']) != (
             's-owodb', 1, False, 0, 0):
         raise ValueError('Expected the registered CPU-only S Task 1 provenance audit')
@@ -87,11 +87,21 @@ def inventory(plan):
         visible, proxy = set(spec['visible']), set(spec['masked_proxy'])
         if visible & proxy or visible | proxy != classes:
             raise ValueError('The complementary S class masks changed')
-    extra_history = {}
+    extra_history, extra_images = {}, {}
     for name, reference in plan['additional_historical_annotations'].items():
-        sources = {row['owod_source_id'] for row in checked(**reference)['images']}
-        extra_history[name] = dict(sources=len(sources), newly_excluded=len(sources - exclusions))
-        exclusions.update(sources)
+        images = {row['owod_source_id']: row for row in checked(**reference)['images']}
+        extra_history[name] = dict(sources=len(images), newly_excluded=len(images.keys() - exclusions))
+        exclusions.update(images)
+        for source, row in images.items():
+            previous = extra_images.setdefault(source, row)
+            if previous['file_name'] != row['file_name']:
+                raise ValueError(f'Changed file binding for historical source {source}')
+    return pure_plan, manifest, release, roster, historical, exclusions, hashes, extra_history, extra_images
+
+
+def inventory(plan):
+    pure_plan, manifest, release, roster, historical, exclusions, hashes, extra_history, _ = provenance_inputs(plan)
+    classes = set(manifest['stages'][0]['classes'])
     target = pure_plan['capacity_target']
     visible_quota, proxy_quota = target['visible_images_per_fold'], target['proxy_images_per_fold']
     size_minimum = target['minimum_proxy_annotations_per_size_per_fold']
