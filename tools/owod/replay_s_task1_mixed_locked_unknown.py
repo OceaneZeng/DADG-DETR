@@ -10,12 +10,15 @@ import numpy as np
 import torch
 from torch.utils.data import DataLoader
 
+from datasets import build_dataset
+from datasets.samplers import DistributedSampler
 from models.graph_local.discovery import build
+from models.graph_local.routed_adapter import install_specs
 from models.ops.functions.ms_deform_attn_func import MSDA
 from models.owod_benchmark_eval import evaluate_author_benchmark, overlaps, voc_prediction_box
 from tools.owod.gnn_calibration import build_calibration_dataset
 from tools.owod.prepare_s_task1_diagnostic_rosters import checked
-from tools.owod.protocol import file_sha256, resolve_image_root
+from tools.owod.protocol import file_sha256, resolve_image_root, stage_files
 from tools.owod.reevaluate_m_task1_locked_unknown import PREDICTION_FIELDS, select_locked_unknown
 from tools.owod.run_s_task1_fresh_reference import atomic_torch_save, checked_cohort
 from tools.owod.screening_data import write_json
@@ -221,16 +224,104 @@ def score_fold(fold, model, post, dataset, entry, visible, evaluation, device, p
                 proxy_class_size_support=entry['proxy_class_size_support'])
 
 
+def prepare_author_endpoint(plan, device):
+    manifest_path = Path(plan['manifest']['path']).resolve()
+    if file_sha256(manifest_path) != plan['manifest']['sha256']:
+        raise ValueError('Changed registered author manifest')
+    manifest, paths = stage_files(manifest_path, 0)
+    settings = checked(**plan['config'])
+    evaluation = manifest['evaluation']
+    visible = manifest['stages'][0]['classes']
+    if (manifest['protocol'] != 's-owodb' or evaluation != settings['owod_evaluation']
+            or (evaluation['test_split'], evaluation['ap_mode'], evaluation['duplicate_test_entries'])
+            != ('test', 'voc2007_11point', 0)
+            or settings['owod_known_class_ids'] != visible or settings['owod_current_class_ids'] != visible
+            or settings['owod_previous_class_ids'] or settings['owod_stage'] != 0
+            or settings['owod_phase'] != 'increment' or settings['owod_protocol'] != 's-owodb'
+            or settings['lightweight'] or settings['cache_mode'] or not settings['distributed']
+            or (settings['batch_size'], settings['world_size']) != (2, 2)
+            or settings['owod_manifest_sha256'] != plan['manifest']['sha256']
+            or Path(settings['val_ann']).resolve() != paths['full_val']
+            or Path(plan['annotation']['path']).resolve() != paths['full_val']
+            or file_sha256(paths['full_val']) != plan['annotation']['sha256']):
+        raise ValueError('Unexpected S Task 1 full author endpoint or native evaluation runtime')
+    dataset = build_dataset('val', Namespace(**settings))
+    sources = {dataset.coco.imgs[image]['owod_source_id'] for image in dataset.ids}
+    if (len(dataset) != plan['model_forwards'] or len(sources) != len(dataset)
+            or sources != set(evaluation['image_source_ids']) or len(dataset) % settings['world_size']):
+        raise ValueError('Expected exactly one prediction for every registered author image')
+
+    checkpoint = Path(plan['checkpoint']['path'])
+    if file_sha256(checkpoint) != plan['checkpoint']['sha256']:
+        raise ValueError('Changed frozen S Task 1 checkpoint')
+    # The pinned training checkpoint includes its original argparse Namespace.
+    state = torch.load(checkpoint, map_location='cpu', weights_only=False, mmap=True)
+    args = state['args']
+    runtime_keys = ('owod_manifest_sha256', 'owod_known_class_ids', 'owod_current_class_ids',
+                    'owod_previous_class_ids', 'owod_phase', 'owod_evaluation', 'instance_mode',
+                    'discovery_version', 'discovery_scoring', 'owod_max_detections', 'backbone')
+    if state['epoch'] != plan['checkpoint_epoch'] or any(getattr(args, key) != settings[key] for key in runtime_keys):
+        raise ValueError('Checkpoint runtime does not match the recorded round-seven configuration')
+    args.device = str(device)
+    model, _, processors = build(args)
+    install_specs(model, getattr(args, 'graph_adapter_specs', []))
+    model.load_state_dict(state['model'], strict=True)
+    post = processors['bbox']
+    if model.known_ids != visible or post.known_ids != visible or post.max_detections != 50 or post.scoring != 'focal':
+        raise ValueError('Changed native focal Top-50 class order or scoring')
+    return model.eval().to(device), post, dataset, visible, evaluation, settings
+
+
+@torch.inference_mode()
+def score_author_endpoint(model, post, dataset, visible, evaluation, settings, device, plan, output):
+    predictions, selections = dict(native={}, candidate={}), {}
+    for rank in range(settings['world_size']):
+        sampler = DistributedSampler(dataset, num_replicas=settings['world_size'], rank=rank, shuffle=False)
+        loader = DataLoader(dataset, settings['batch_size'], sampler=sampler, collate_fn=collate_fn,
+                            num_workers=settings['num_workers'], pin_memory=True, multiprocessing_context='spawn')
+        for samples, targets in loader:
+            sizes = torch.stack([target['orig_size'] for target in targets]).to(device)
+            outputs = model(samples.to(device))
+            canonical = post(outputs, sizes)
+            for i, (target, native_row) in enumerate(zip(targets, canonical, strict=True)):
+                image_id = int(target['image_id'])
+                values = {key: outputs[key][i:i+1] for key in
+                          ('pred_logits', 'pred_objectness', 'pred_novelty', 'pred_boxes', 'geometry_quality')}
+                native, candidate, selection = select_native_representative_refill(post, values, sizes[i], visible, native_row)
+                known = native['labels'] != 91
+                if (image_id in selections or not torch.equal(native['labels'], candidate['labels'])
+                        or any(not torch.equal(native[key][known], candidate[key][known]) for key in PREDICTION_FIELDS)):
+                    raise ValueError('Repeated author image or changed native known detections or per-image unknown count')
+                predictions['native'][image_id], predictions['candidate'][image_id] = native, candidate
+                selections[image_id] = selection
+            if len(selections) == settings['batch_size'] or len(selections) % 200 == 0:
+                print(f'Evaluating author test {len(selections)}/{len(dataset)} images', flush=True)
+
+    if set(selections) != set(dataset.ids):
+        raise ValueError('Incomplete full author endpoint')
+    native_metrics = evaluate_author_benchmark(predictions['native'], dataset.coco, visible, [], visible, evaluation)
+    parity = native_metrics == plan['native_round7_metrics']
+    write_json(output / 'native-parity.json', dict(passed=parity, actual=native_metrics,
+                                                  expected=plan['native_round7_metrics']))
+    if not parity:
+        raise ValueError('Native author metrics disagree with the recorded S Task 1 round-seven metrics')
+    result = compare(predictions, dataset, visible, evaluation, selections, plan['gate'])
+    atomic_torch_save(predictions, output / 'predictions.pt')
+    return result
+
+
 def main():
     parser = ArgumentParser(description=__doc__)
     parser.add_argument('--plan', required=True)
     parser.add_argument('--plan-sha256', required=True)
     parser.add_argument('--output', type=Path, required=True)
     parser.add_argument('--preflight', action='store_true')
+    parser.add_argument('--author-endpoint', action='store_true')
     options = parser.parse_args()
     plan = checked(options.plan, options.plan_sha256)
+    budget = 4952 if options.author_endpoint else 1024
     if (plan['protocol'], plan['task'], plan['formal'], plan['optimizer_updates'], plan['model_forwards']) != (
-            's-owodb', 1, False, 0, 1024):
+            's-owodb', 1, False, 0, budget):
         raise ValueError('Expected the registered fixed S Task 1 frozen ranking replay')
     selection_rule = plan.get('selection_rule', 'locked_geometry_rank')
     selector = {'locked_geometry_rank': select_locked_unknown,
@@ -248,6 +339,18 @@ def main():
     with FileLock(str(options.output / 'run.lock'), timeout=0):
         if (options.output / name).exists():
             raise FileExistsError(options.output / name)
+        if options.author_endpoint:
+            if selection_rule != 'native_representative_refill' or plan['scope'] != 'frozen_author_round7':
+                raise ValueError('Expected the qualified representative refill on the fixed round-seven reference')
+            model, post, dataset, visible, evaluation, settings = prepare_author_endpoint(plan, device)
+            result = dict(state='complete', plan_sha256=options.plan_sha256, formal=False, optimizer_updates=0,
+                          protocol='s-owodb', task=1, checkpoint_epoch=plan['checkpoint_epoch'], images=len(dataset),
+                          model_forwards=0 if options.preflight else len(dataset), selection_rule=selection_rule)
+            if not options.preflight:
+                result.update(score_author_endpoint(model, post, dataset, visible, evaluation, settings, device,
+                                                    plan, options.output))
+            write_json(options.output / name, result)
+            return
         results = {}
         for fold, (dataset, entry, visible) in prepare_panels(plan).items():
             model, post, evaluation = prepare_model(plan, fold, visible, device)
