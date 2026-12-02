@@ -21,10 +21,10 @@ from tools.owod.probe_formal_top50_coverage import voc_boxes
 from tools.owod.protocol import file_sha256, resolve_image_root
 from tools.owod.screening_data import write_json
 from tools.owod.trace_s_task1_proxy_geometry import STAGES, dense_target_trace, layer_boxes
-from util.box_ops import box_cxcywh_to_xyxy, box_xyxy_to_cxcywh
+from util.box_ops import box_cxcywh_to_xyxy, box_iou, box_xyxy_to_cxcywh
 
 
-def read_quality_support(annotations, state, selector, scale, target):
+def read_quality_support(annotations, state, selector, scale, target, *, calibration=False):
     valid = torch.where(state['valid'][0])[0]
     priority = state['logits'][0]
     if selector.rank_within_level:
@@ -43,8 +43,9 @@ def read_quality_support(annotations, state, selector, scale, target):
         raise ValueError('Reconstructed normalized boxes do not match the deterministic data loader')
     neighbors = nearby_anchor_ids(boxes, state['anchors'][0], valid)
     rows = {}
-    for ann, nearby in zip(annotations, neighbors, strict=True):
-        eligible = overlaps(np.asarray(ann['voc_bbox']), dense) > .50
+    for ann, nearby, box in zip(annotations, neighbors, boxes, strict=True):
+        voc_iou = overlaps(np.asarray(ann['voc_bbox']), dense)
+        eligible = voc_iou > .50
         if not eligible.any() or eligible[shortlist.cpu().numpy()].any():
             raise ValueError(f'Expected a dense hit outside the native shortlist: {ann["id"]}')
         indices = torch.as_tensor(np.flatnonzero(eligible), device=valid.device)
@@ -55,11 +56,31 @@ def read_quality_support(annotations, state, selector, scale, target):
             native_cutoff_rank=cutoff_rank, best_rank=best_rank, best_rank_ratio=best_rank / cutoff_rank,
             best_rank_tie_size=int((scores == best_score).sum()), within_double_cutoff=bool(eligible[double.cpu().numpy()].any()),
         )
+        if calibration and rows[ann['id']]['native_nearby_eligible_cells']:
+            nearby_valid = torch.searchsorted(valid, nearby)
+            overlap = torch.as_tensor(voc_iou[nearby_valid.cpu().numpy()], device=nearby.device)
+            good = overlap > .50
+            low = overlap <= .30
+            raw = state['logits'][0, nearby]
+            probe = raw[good].amax()
+            native_neighborhood_scores = scores[nearby_valid]
+            native_probe = native_neighborhood_scores[good].amax()
+            native_rank = int((scores > native_probe).sum()) + 1
+            neighborhood_rank = int((native_neighborhood_scores > native_probe).sum()) + 1
+            continuous = box_iou(box_cxcywh_to_xyxy(box[None]),
+                                 box_cxcywh_to_xyxy(state['boxes'][0, nearby]))[0][0]
+            rows[ann['id']]['calibration'] = dict(
+                inversion=bool((raw[low] > probe).any()), low_iou_neighbors=int(low.sum()),
+                ranked_supported_cell=native_rank, rank_among_supervised_neighbors=neighborhood_rank,
+                outside_neighbors_ranked_ahead=native_rank - neighborhood_rank,
+                cells=[dict(voc_iou=float(voc), continuous_iou=float(iou), quality_probability=float(score))
+                       for voc, iou, score in zip(overlap.tolist(), continuous.tolist(), raw.sigmoid().tolist(), strict=True)],
+            )
     return rows
 
 
 @torch.inference_mode()
-def trace_panel(model, path, root, current, device, quality_support=None):
+def trace_panel(model, path, root, current, device, quality_support=None, *, calibration=False):
     data, loader = make_loader(root, path, 1, 2)
     transformer = model.detr.transformer
     tracked = {}
@@ -85,7 +106,8 @@ def trace_panel(model, path, root, current, device, quality_support=None):
                         and encoder[ann['id']]['dense'] > .50 >= encoder[ann['id']]['shortlist']]
             if relevant:
                 quality_support.update(read_quality_support(relevant, outputs['geometry'],
-                                                            transformer.instance_proposals, scale, target))
+                                                            transformer.instance_proposals, scale, target,
+                                                            calibration=calibration))
         for ann in annotations:
             key = ann['id']
             if key in tracked:
