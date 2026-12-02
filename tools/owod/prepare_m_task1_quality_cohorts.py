@@ -56,7 +56,10 @@ def audit_roles(plan, output, plan_sha):
     occupied_hashes = {file_sha256(root / row['file_name']) for row in protected.values()}
     eligible = {source for source in official.keys() - protected.keys() if labels[source]}
     roles = {}
-    for role in ('panel-a', 'panel-b', 'fit'):
+    role_order = ('panel-a', 'panel-b') if plan.get('holdout_only') else ('panel-a', 'panel-b', 'fit')
+    if set(plan['roles']) != set(role_order):
+        raise ValueError('Expected the registered M Task 1 roster roles')
+    for role in role_order:
         budget = plan['roles'][role]
         order = sorted(eligible, key=lambda source: (
             sha256(f'{plan["seed"]}:{role}:{source}'.encode()).digest(), source))
