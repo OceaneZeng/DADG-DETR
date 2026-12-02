@@ -49,6 +49,67 @@ def source_hashes(root, rows, label):
     return hashes
 
 
+def materialize_roles(release, picks, directory):
+    roles = {}
+    for key, (classes, sources) in picks.items():
+        cohort = subset(release, sources, set(classes))
+        cohort['categories'] = [row for row in cohort['categories'] if row['id'] in classes]
+        path = directory / (key.replace('/', '-') + '.json')
+        write_json(path, cohort)
+        ordered = [row['owod_source_id'] for row in cohort['images']]
+        roles[key] = dict(path=str(path), sha256=file_sha256(path), images=len(ordered), source_ids=ordered,
+                          image_ids=[row['id'] for row in cohort['images']], image_sha256=[sources[src] for src in ordered])
+    return roles
+
+
+def seal_witness(plan, destination, digest):
+    binding = plan['official_manifest']
+    manifest_path = Path(binding['path']).resolve()
+    checked(**binding)
+    manifest, files = stage_files(manifest_path, 0)
+    witness = checked(**plan['capacity_witness'])
+    expected = ('m-owodb', 'capacity_verified', False, binding['sha256'], True, plan['masks'])
+    observed = (manifest['protocol'], witness['state'], witness['formal'], witness['manifest_sha256'],
+                witness['groups_disjoint_by_source_and_sha256'], witness['masks'])
+    if observed != expected:
+        raise ValueError('Changed protocol or independent capacity witness')
+    root = resolve_image_root(manifest_path, manifest)
+    release = read_json(files['increment_train'])
+    images = {row['owod_source_id']: row for row in release['images']}
+    if images.keys() != set(manifest['splits']['t1_train']) or len(images) != len(release['images']):
+        raise ValueError('Changed official Task 1 source identities')
+    order = manifest['stages'][0]['classes']
+    author_alias = {alias(src) for src in manifest['evaluation']['image_source_ids']}
+    cap = plan['capacity']
+    minimum = cap['minimum_ordinary_holdout_instances_per_class_in_its_role']
+    used_ids, used_bytes, picks = set(), set(), {}
+    for fold, mask in plan['masks'].items():
+        for kind in ('fit', 'visible_holdout', 'proxy_holdout'):
+            key = f'{fold}/{kind}'
+            record = witness['witnesses'][key]
+            sources = dict(zip(record['source_ids'], record['image_sha256'], strict=True))
+            evidence = witness['evidence'][key]
+            if not evidence['passed'] or len(sources) != cap[f'{kind}_images_per_fold']:
+                raise ValueError(f'Changed witness budget: {key}')
+            if kind != 'fit' and min(evidence['ordinary_instances'].values()) < minimum:
+                raise ValueError(f'Insufficient sealed class support: {key}')
+            for source, image_hash in sources.items():
+                source_id = alias(source)
+                if (source_id in author_alias or source_id in used_ids or image_hash in used_bytes
+                        or file_sha256(root / images[source]['file_name']) != image_hash):
+                    raise ValueError(f'Changed source identity or content: {key}/{source}')
+                used_ids.add(source_id)
+                used_bytes.add(image_hash)
+            classes = [category for category in order if category not in mask] if kind == 'proxy_holdout' else mask
+            picks[key] = classes, sources
+            print(f'{key}: verified {len(sources)} exact witness images', flush=True)
+    roles = materialize_roles(release, picks, destination.parent)
+    return dict(state='complete', formal=False, plan_sha256=digest, manifest_sha256=binding['sha256'],
+                masks=plan['masks'], roles=roles, capacity_witness=plan['capacity_witness'],
+                groups_disjoint_by_source_and_sha256=True, final_independent_qualification=False,
+                model_forwards=0, optimizer_updates=0)
+
+
 def audit(plan, comparison, old, destination, digest):
     binding = plan['official_manifest']
     manifest_path = Path(binding['path']).resolve()
@@ -156,15 +217,7 @@ def audit(plan, comparison, old, destination, digest):
         return dict(report, state='capacity_verified', witnesses=witnesses, groups_disjoint_by_source_and_sha256=True)
     if not all(row['passed'] for row in evidence.values()):
         return dict(report, state='blocked', reason='insufficient_registered_pure_source_capacity')
-    roles = {}
-    for key, (classes, sources) in picks.items():
-        cohort = subset(release, sources, set(classes))
-        cohort['categories'] = [row for row in cohort['categories'] if row['id'] in classes]
-        path = destination.parent / (key.replace('/', '-') + '.json')
-        write_json(path, cohort)
-        ordered = [row['owod_source_id'] for row in cohort['images']]
-        roles[key] = dict(path=str(path), sha256=file_sha256(path), images=len(ordered), source_ids=ordered,
-                          image_ids=[row['id'] for row in cohort['images']], image_sha256=[sources[source] for source in ordered])
+    roles = materialize_roles(release, picks, destination.parent)
     return dict(report, state='complete', roles=roles, groups_disjoint_by_source_and_sha256=True)
 
 
@@ -187,7 +240,11 @@ def main():
     with FileLock(str(args.output.parent / 'run.lock'), timeout=0):
         if args.output.exists():
             raise FileExistsError(args.output)
-        write_json(args.output, audit(plan, report, previous, args.output, args.plan_sha256))
+        if 'capacity_witness' in plan:
+            result = seal_witness(plan, args.output, args.plan_sha256)
+        else:
+            result = audit(plan, report, previous, args.output, args.plan_sha256)
+        write_json(args.output, result)
 
 
 if __name__ == '__main__':
