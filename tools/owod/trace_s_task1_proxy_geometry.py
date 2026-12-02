@@ -29,6 +29,7 @@ BUCKETS = (
     'active_encoder_geometry_present_but_no_final_geometry',
     'no_active_encoder_geometry_and_no_final_geometry',
 )
+STAGES = ('dense', 'shortlist', 'active')
 
 
 def prepare_fold(plan, fold, source, root, released):
@@ -111,22 +112,77 @@ def target_trace(ann, encoder, decoder, slots, emitted, labels, known):
                 decoder_any_query_hits=layer_hits, strongest_encoder_slot_hits=same_slot, miss_bucket=bucket)
 
 
+def dense_target_trace(annotations, geometry, selector, scale):
+    valid = torch.where(geometry['valid'][0])[0]
+    active = geometry['chosen'][0, geometry['active'][0]]
+    priority = geometry['logits'][0]
+    if selector.rank_within_level:
+        priority = selector.within_level_scores(priority, geometry['masks'], 0)
+    quota = geometry['chosen'].shape[1]
+    shortlist = valid[priority[valid].topk(min(len(valid), quota * selector.shortlist_multiplier)).indices]
+    if not len(valid) or not torch.isin(active, shortlist).all():
+        raise ValueError('The reconstructed shortlist does not contain every native active cell')
+    coords = box_cxcywh_to_xyxy(geometry['boxes'][0]) * scale
+    dense = voc_boxes(coords[valid])
+    if not np.isfinite(dense).all():
+        raise ValueError('The dense valid proposal grid contains nonfinite boxes')
+    groups = (dense, dense[torch.searchsorted(valid, shortlist).cpu().numpy()],
+              dense[torch.searchsorted(valid, active).cpu().numpy()])
+    readings = {}
+    for annotation in annotations:
+        truth = np.asarray(annotation['voc_bbox'])
+        readings[annotation['id']] = {stage: float(overlaps(truth, boxes).max(initial=0.))
+                                      for stage, boxes in zip(STAGES, groups)}
+    return readings
+
+
+def dense_summary(rows, maxima):
+    summary = {}
+    for group, subset in (
+        ('fixed_proxy_miss_bucket', [row for row in rows if row['role'] == 'released_masked_proxy'
+                                    and row['miss_bucket'] == BUCKETS[2]]),
+        ('visible_reference', [row for row in rows if row['role'] == 'visible']),
+    ):
+        hits = Counter()
+        for row in subset:
+            values = maxima[row['annotation_id']]
+            if ((values['active'] > .5) != row['encoder_hit']
+                    or not values['active'] <= values['shortlist'] <= values['dense']):
+                raise ValueError(f'Native active or nested proposal coverage differs for {row["annotation_id"]}')
+            hits.update(stage for stage in STAGES if values[stage] > .5)
+        summary[group] = dict(targets=len(subset), hits={stage: hits[stage] for stage in STAGES})
+    return summary
+
+
 @torch.inference_mode()
-def trace(model, post, data, settings, device, expected):
+def trace(model, post, data, settings, device, expected, dense_reference=None):
     predictions, rows = {}, []
+    frozen_rows = {} if dense_reference is None else {row['annotation_id']: row for row in dense_reference['targets']}
+    maxima = {}
     for index, (samples, targets) in enumerate(DataLoader(data, batch_size=1, collate_fn=collate_fn), 1):
         target = targets[0]
         image_id = int(target['image_id'])
         size = target['orig_size'].view(1, 2).to(device)
         height, width = size[0].tolist()
         outputs = model(samples.to(device))
-        encoder, decoder, slots = layer_boxes(outputs, size.new_tensor([width, height, width, height]), settings['dec_layers'])
+        scale = size.new_tensor([width, height, width, height])
+        encoder, decoder, slots = layer_boxes(outputs, scale, settings['dec_layers'])
         row = post(outputs, size)[0]
         predictions[image_id] = {key: row[key].cpu() for key in ('boxes', 'labels', 'scores')}
         emitted, labels = voc_boxes(row['boxes']), row['labels'].cpu().numpy()
+        dense_annotations = []
         for ann in data.coco.imgToAnns[image_id]:
             if not any(ann.get(flag) for flag in ('difficult', 'iscrowd', 'ignore')):
-                rows.append(target_trace(ann, encoder, decoder, slots, emitted, labels, post.known_ids))
+                traced = target_trace(ann, encoder, decoder, slots, emitted, labels, post.known_ids)
+                rows.append(traced)
+                if dense_reference is not None:
+                    if traced != frozen_rows.get(ann['id']):
+                        raise ValueError(f'Archived geometry attribution differs for {ann["id"]}')
+                    if traced['role'] == 'visible' or traced['miss_bucket'] == BUCKETS[2]:
+                        dense_annotations.append(ann)
+        if dense_annotations:
+            maxima.update(dense_target_trace(dense_annotations, outputs['geometry'],
+                                             model.detr.transformer.instance_proposals, scale))
         if index == 1 or index % 128 == 0:
             print(f'Traced {index}/{len(data)} images', flush=True)
     metrics = evaluate_author_benchmark(predictions, data.coco, post.known_ids, [], post.known_ids, settings['owod_evaluation'])
@@ -151,7 +207,36 @@ def trace(model, post, data, settings, device, expected):
             encoder_slot_hits=[sum(row['strongest_encoder_slot_hits'][i] for row in subset if row['encoder_hit'])
                                for i in range(settings['dec_layers'])],
         )
-    return dict(metrics=metrics, target_geometry=summaries, targets=rows)
+    report = dict(metrics=metrics, target_geometry=summaries, targets=rows)
+    if dense_reference is not None:
+        if report != dense_reference:
+            raise ValueError('The native metrics, target order or geometry summary differs from the archived trace')
+        report['dense_coverage'] = dense_summary(rows, maxima)
+        report['proposal_max_iou'] = maxima
+    return report
+
+
+def dense_baselines(args, plan):
+    dense_plan = checked(args.dense_plan, args.dense_plan_sha256)
+    budget = dense_plan['budget']
+    if ((dense_plan['protocol'], dense_plan['task'], dense_plan['formal']) != ('s-owodb', 1, False)
+            or (budget['maximum_model_forwards'], budget['optimizer_updates'], budget['effective_batch'],
+                budget['rtx3090_count']) != (2048, 0, 1, 1)
+            or dense_plan['parent_trace_plan']['sha256'] != args.plan_sha256):
+        raise ValueError('Expected the registered frozen dense encoder plan')
+    baseline = checked(args.archived_trace / 'comparison.json', dense_plan['paired_result']['sha256'])
+    if (baseline['state'] != 'complete' or baseline['formal'] or baseline['plan_sha256'] != args.plan_sha256
+            or baseline['model_forwards'] != plan['budget']['model_forwards'] or baseline['optimizer_updates'] != 0):
+        raise ValueError('The paired frozen geometry comparison differs from the registered parent')
+    reports = {}
+    for fold in ('visible_even', 'visible_odd'):
+        digest = dense_plan['fold_role_artifacts'][fold]['sha256']
+        reports[fold] = checked(args.archived_trace / f'{fold}.json', digest)
+        proxy = reports[fold]['target_geometry']['released_masked_proxy']
+        if (digest != baseline['folds'][fold]['sha256']
+                or proxy['miss_buckets'][BUCKETS[2]] != dense_plan['motivation'][fold]['no_active_encoder_and_no_final']):
+            raise ValueError(f'The fixed proxy miss bucket differs for {fold}')
+    return reports
 
 
 def main():
@@ -162,7 +247,13 @@ def main():
     parser.add_argument('--native-replay', type=Path, required=True)
     parser.add_argument('--output', type=Path, required=True)
     parser.add_argument('--preflight', action='store_true')
+    parser.add_argument('--dense-plan', type=Path)
+    parser.add_argument('--dense-plan-sha256')
+    parser.add_argument('--archived-trace', type=Path)
     args = parser.parse_args()
+    dense_args = (args.dense_plan, args.dense_plan_sha256, args.archived_trace)
+    if any(dense_args) and not all(dense_args):
+        parser.error('Dense coverage requires the hashed plan and archived native trace')
     plan = checked(args.plan, args.plan_sha256)
     if (plan['protocol'], plan['task'], plan['formal'], plan['budget']['model_forwards'],
         plan['budget']['optimizer_updates']) != ('s-owodb', 1, False, 2048, 0):
@@ -171,6 +262,7 @@ def main():
     root = resolve_image_root(Path(plan['manifest']['path']).resolve(), manifest)
     native = checked(args.native_reference_plan, plan['reference_plan']['sha256'])
     expected = checked(args.native_replay, plan['native_replay']['sha256'])
+    dense = dense_baselines(args, plan) if args.dense_plan is not None else {}
     extension = Path(MSDA.__file__).resolve()
     if extension.parent != Path.cwd() or file_sha256(extension) != native['server_inputs']['extension_sha256']:
         raise ValueError('Use the registered repository CUDA extension')
@@ -195,11 +287,13 @@ def main():
             if args.preflight:
                 reports[fold] = dict(images=len(data), native_eval_transform='lightweight', model_loaded_strictly=True)
             else:
-                report = trace(model.to(device), post, data, settings, device, expected['folds'][fold])
+                report = trace(model.to(device), post, data, settings, device, expected['folds'][fold], dense.get(fold))
                 artifact = args.output / f'{fold}.json'
                 write_json(artifact, report)
                 reports[fold] = dict(path=str(artifact), sha256=file_sha256(artifact),
                                      metrics=report['metrics'], target_geometry=report['target_geometry'])
+                if dense:
+                    reports[fold]['dense_coverage'] = report['dense_coverage']
                 proxy[fold] = report['target_geometry']['released_masked_proxy']
                 forwards += len(data)
             del model
@@ -208,9 +302,18 @@ def main():
         directions = [bucket for bucket in BUCKETS if proxy and all(
             row['miss_buckets'][bucket] >= 100 and 5 * row['miss_buckets'][bucket] >= 3 * row['typed_misses']
             for row in proxy.values())]
-        write_json(path, dict(state='complete', formal=False, plan_sha256=args.plan_sha256, model_forwards=forwards,
-                              optimizer_updates=0, folds=reports, qualifying_directions=directions,
-                              slot_semantics='The chosen encoder box supplies a center reference and features to that decoder slot.'))
+        result = dict(state='complete', formal=False, plan_sha256=args.plan_sha256, model_forwards=forwards,
+                      optimizer_updates=0, folds=reports, qualifying_directions=directions,
+                      slot_semantics='The chosen encoder box supplies a center reference and features to that decoder slot.')
+        if dense:
+            result.update(dense_plan_sha256=args.dense_plan_sha256, qualifying_directions=[])
+            if not args.preflight:
+                fixed = [entry['dense_coverage']['fixed_proxy_miss_bucket'] for entry in reports.values()]
+                if all(5 * row['hits']['dense'] >= 3 * row['targets'] for row in fixed):
+                    result['qualifying_directions'] = ['proposal_selection']
+                elif all(5 * row['hits']['dense'] <= 2 * row['targets'] for row in fixed):
+                    result['qualifying_directions'] = ['dense_proposal_geometry']
+        write_json(path, result)
         print(path, flush=True)
 
 
