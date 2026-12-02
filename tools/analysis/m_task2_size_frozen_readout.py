@@ -9,6 +9,7 @@ from filelock import FileLock
 import numpy as np
 import torch
 
+from models.graph_local.instance_proposals import nearby_anchor_ids
 from models.ops.functions.ms_deform_attn_func import MSDA
 from models.owod_benchmark_eval import overlaps
 from tools.analysis.m_task2_size_capacity import SIZES, box_size
@@ -16,13 +17,49 @@ from tools.owod.diagnose_learning import make_loader
 from tools.owod.gnn_calibration import load_detector
 from tools.owod.prepare_m_task2_score_holdout import ordinary
 from tools.owod.prepare_s_task1_diagnostic_rosters import checked
+from tools.owod.probe_formal_top50_coverage import voc_boxes
 from tools.owod.protocol import file_sha256, resolve_image_root
 from tools.owod.screening_data import write_json
 from tools.owod.trace_s_task1_proxy_geometry import STAGES, dense_target_trace, layer_boxes
+from util.box_ops import box_cxcywh_to_xyxy, box_xyxy_to_cxcywh
+
+
+def read_quality_support(annotations, state, selector, scale, target):
+    valid = torch.where(state['valid'][0])[0]
+    priority = state['logits'][0]
+    if selector.rank_within_level:
+        priority = selector.within_level_scores(priority, state['masks'], 0)
+    scores = priority[valid]
+    cutoff_rank = min(len(valid), state['chosen'].shape[1] * selector.shortlist_multiplier)
+    shortlist = scores.topk(cutoff_rank).indices
+    double = scores.topk(min(len(valid), cutoff_rank * 2)).indices
+    coords = box_cxcywh_to_xyxy(state['boxes'][0, valid]) * scale
+    dense = voc_boxes(coords)
+    source = scale.new_tensor([ann['bbox'] for ann in annotations])
+    source[:, 2:] += source[:, :2]
+    boxes = box_xyxy_to_cxcywh((source / scale).clamp(0., 1.))
+    transformed = target['boxes'].to(boxes)
+    if not torch.isclose(boxes[:, None], transformed, atol=3e-7, rtol=0.).all(-1).any(-1).all():
+        raise ValueError('Reconstructed normalized boxes do not match the deterministic data loader')
+    neighbors = nearby_anchor_ids(boxes, state['anchors'][0], valid)
+    rows = {}
+    for ann, nearby in zip(annotations, neighbors, strict=True):
+        eligible = overlaps(np.asarray(ann['voc_bbox']), dense) > .50
+        if not eligible.any() or eligible[shortlist.cpu().numpy()].any():
+            raise ValueError(f'Expected a dense hit outside the native shortlist: {ann["id"]}')
+        indices = torch.as_tensor(np.flatnonzero(eligible), device=valid.device)
+        best_score = scores[indices].amax()
+        best_rank = int((scores > best_score).sum()) + 1
+        rows[ann['id']] = dict(
+            eligible_cells=len(indices), native_nearby_eligible_cells=int(torch.isin(nearby, valid[indices]).sum()),
+            native_cutoff_rank=cutoff_rank, best_rank=best_rank, best_rank_ratio=best_rank / cutoff_rank,
+            best_rank_tie_size=int((scores == best_score).sum()), within_double_cutoff=bool(eligible[double.cpu().numpy()].any()),
+        )
+    return rows
 
 
 @torch.inference_mode()
-def trace_panel(model, path, root, current, device):
+def trace_panel(model, path, root, current, device, quality_support=None):
     data, loader = make_loader(root, path, 1, 2)
     transformer = model.detr.transformer
     tracked = {}
@@ -43,6 +80,12 @@ def trace_panel(model, path, root, current, device):
                             for layer in layers] for ann in annotations}
         misses = [ann for ann in annotations if not hits[ann['id']][-1]]
         encoder = dense_target_trace(misses, outputs['geometry'], transformer.instance_proposals, scale) if misses else {}
+        if quality_support is not None:
+            relevant = [ann for ann in misses if box_size(ann) != 'small'
+                        and encoder[ann['id']]['dense'] > .50 >= encoder[ann['id']]['shortlist']]
+            if relevant:
+                quality_support.update(read_quality_support(relevant, outputs['geometry'],
+                                                            transformer.instance_proposals, scale, target))
         for ann in annotations:
             key = ann['id']
             if key in tracked:
@@ -76,14 +119,53 @@ def summarize(rows):
     return {key: {name: counts[name] for name in names} for key, counts in groups.items()}
 
 
+def support_report(summary, rows, support, reference):
+    archive = checked(reference['path'], reference['sha256'])
+    old_rows = archive['targets']
+    if summary != reference['sizes'] or old_rows.keys() != {str(key) for key in rows}:
+        raise ValueError('Frozen stage totals or target identities changed')
+    for key, row in rows.items():
+        old = old_rows[str(key)]
+        if any(row[k] != old[k] for k in ('image_id', 'size', 'category', 'decoder_hits')):
+            raise ValueError(f'Changed archived target or decoder geometry: {key}')
+        if not row['decoder_hits'][-1] and any(
+                (row['encoder_max_iou'][stage] > .50) != (old['encoder_max_iou'][stage] > .50) for stage in STAGES):
+            raise ValueError(f'Changed archived encoder geometry: {key}')
+    totals = summary['medium_or_large']
+    if len(support) != totals['dense'] - totals['shortlist']:
+        raise ValueError('Changed quality-support primary cohort')
+    supported = sum(bool(row['native_nearby_eligible_cells']) for row in support.values())
+    return dict(primary_targets=len(support), native_quality_supported=supported,
+                native_quality_unsupported=len(support) - supported,
+                within_double_cutoff=sum(row['within_double_cutoff'] for row in support.values()))
+
+
+def support_scope(cli, plan):
+    scope = checked(cli.support_plan, cli.support_plan_sha256)
+    archive = checked(cli.support_baseline, scope['outcome_evidence']['sha256'])
+    if ((scope['protocol'], scope['task'], scope['formal']) != ('m-owodb', 2, False)
+            or scope['frozen_readout_plan']['sha256'] != cli.plan_sha256
+            or scope['checkpoint'] != plan['frozen_checkpoint'] or scope['budget'] != plan['budget']
+            or archive['plan_sha256'] != cli.plan_sha256 or not archive['gate_passed']):
+        raise ValueError('Changed registered quality support scope')
+    return scope['gate'], archive['panels']
+
+
 def main():
     parser = ArgumentParser(description=__doc__)
     for name in ('plan', 'scoring-plan', 'output'):
         parser.add_argument(f'--{name}', type=Path, required=True)
     for name in ('plan-sha256', 'scoring-plan-sha256'):
         parser.add_argument(f'--{name}', required=True)
+    parser.add_argument('--support-plan', type=Path)
+    parser.add_argument('--support-plan-sha256')
+    parser.add_argument('--support-baseline', type=Path)
     args = parser.parse_args()
+    support_args = (args.support_plan, args.support_plan_sha256, args.support_baseline)
+    if any(support_args) and not all(support_args):
+        parser.error('Quality-support attribution requires the registered plan, digest and baseline')
     plan = checked(args.plan, args.plan_sha256)
+    quality_scope = support_scope(args, plan) if args.support_plan else None
     scoring = checked(args.scoring_plan, args.scoring_plan_sha256)
     sealed = checked(**plan['sealed_panels'])
     trained = checked(**plan['training_receipt'])
@@ -138,16 +220,33 @@ def main():
                     or any(file_sha256(root / row['file_name']) != refs[row['owod_source_id']] for row in panel['images'])):
                 raise ValueError(f'Changed sealed cohort: {tag}')
             targets = {ann['id'] for ann in panel['annotations'] if ordinary(ann)}
-            rows, count = trace_panel(model, fold['path'], root, current, device)
+            support = {} if quality_scope else None
+            rows, count = trace_panel(model, fold['path'], root, current, device, support)
             summary = summarize(rows)
             if rows.keys() != targets or any(summary[size]['targets'] != fold['ordinary_counts'][size] for size in SIZES):
                 raise ValueError(f'Changed sealed Current targets or size bins: {tag}')
             report = args.output / f'{tag}.json'
-            write_json(report, dict(targets=rows, sizes=summary))
+            details = dict(targets=rows, sizes=summary)
+            if quality_scope:
+                details['quality_support'] = support
+                details['quality_support_totals'] = support_report(summary, rows, support, quality_scope[1][tag])
+            write_json(report, details)
             reports[tag] = dict(path=str(report), sha256=file_sha256(report), sizes=summary)
+            if quality_scope:
+                reports[tag]['quality_support'] = details['quality_support_totals']
             forwards += count
         if forwards != budget['maximum_model_forwards']:
             raise ValueError('Unexpected frozen forward count')
+        if quality_scope:
+            gate, _ = quality_scope
+            totals = [entry['quality_support'] for entry in reports.values()]
+            decisions = [field for field in ('native_quality_supported', 'native_quality_unsupported') if all(
+                row['primary_targets'] >= gate['minimum_primary_targets_per_panel']
+                and row[field] >= gate['majority_margin'] * row['primary_targets'] for row in totals)]
+            write_json(destination, dict(state='complete', formal=False, optimizer_updates=0, detector_forwards=forwards,
+                                         plan_sha256=args.support_plan_sha256, detector_checkpoint_sha256=checkpoint['sha256'],
+                                         decisions=decisions, panels=reports))
+            return
         gate = plan['gate']
         minimum = gate['minimum_misses_per_primary_stratum_per_panel']
         for entry in reports.values():
