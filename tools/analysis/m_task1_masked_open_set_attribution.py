@@ -56,7 +56,9 @@ def audit(plan):
     known = fit['masks'][plan['fold']]
     data = COCO(holdout['path'])
     sources = [image['owod_source_id'] for image in payload['images']]
-    if (len(sources) != 384 or len(set(sources)) != len(sources)
+    endpoints = fit['endpoints']
+    expected_sources = endpoints['visible_eval_images_per_fold'] + endpoints['proxy_eval_images_per_fold']
+    if (len(sources) != expected_sources or len(set(sources)) != len(sources)
             or not set(sources) <= set(manifest['splits']['t1_train'])
             or set(sources).intersection(manifest['evaluation']['image_source_ids'])
             or set(data.cats) != set(manifest['stages'][0]['classes'])):
@@ -104,8 +106,9 @@ def main():
     parser.add_argument('--output', required=True, type=Path)
     args = parser.parse_args()
     plan = checked(args.plan, args.plan_sha256)
-    if (plan['protocol'], plan['task'], plan['fold'], plan['formal'], plan['optimization_updates'],
-            plan['detector_forwards']) != ('m-owodb', 1, 'visible_even', False, 0, 0):
+    if (plan['fold'] not in ('visible_even', 'visible_odd')
+            or (plan['protocol'], plan['task'], plan['formal'], plan['optimization_updates'],
+                plan['detector_forwards']) != ('m-owodb', 1, False, 0, 0)):
         raise ValueError('Expected the fixed M Task 1 archived-prediction diagnostic')
     args.output.parent.mkdir(parents=True, exist_ok=True)
     with FileLock(str(args.output.parent / 'run.lock'), timeout=0):
