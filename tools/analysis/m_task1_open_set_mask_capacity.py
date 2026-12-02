@@ -73,6 +73,9 @@ def seal_witness(plan, destination, digest):
                 witness['groups_disjoint_by_source_and_sha256'], witness['masks'])
     if observed != expected:
         raise ValueError('Changed protocol or independent capacity witness')
+    mixed_proxy_fold = plan.get('mixed_proxy_fold')
+    if mixed_proxy_fold != witness.get('mixed_proxy_fold'):
+        raise ValueError('Changed mixed proxy scope of the capacity witness')
     root = resolve_image_root(manifest_path, manifest)
     release = read_json(files['increment_train'])
     images = {row['owod_source_id']: row for row in release['images']}
@@ -101,13 +104,16 @@ def seal_witness(plan, destination, digest):
                 used_ids.add(source_id)
                 used_bytes.add(image_hash)
             classes = [category for category in order if category not in mask] if kind == 'proxy_holdout' else mask
+            if fold == mixed_proxy_fold and kind == 'proxy_holdout':
+                classes = order
             picks[key] = classes, sources
             print(f'{key}: verified {len(sources)} exact witness images', flush=True)
     roles = materialize_roles(release, picks, destination.parent)
     return dict(state='complete', formal=False, plan_sha256=digest, manifest_sha256=binding['sha256'],
                 masks=plan['masks'], roles=roles, capacity_witness=plan['capacity_witness'],
                 groups_disjoint_by_source_and_sha256=True, final_independent_qualification=False,
-                model_forwards=0, optimizer_updates=0)
+                model_forwards=0, optimizer_updates=0,
+                **({'mixed_proxy_fold': mixed_proxy_fold} if mixed_proxy_fold else {}))
 
 
 def audit(plan, comparison, old, destination, digest):
@@ -174,6 +180,9 @@ def audit(plan, comparison, old, destination, digest):
             or set(masks['visible_even']) | set(masks['visible_odd']) != set(order)):
         raise ValueError('Expected complementary masks in the official M Task 1 class order')
     pools = {fold: {source for source in support if present[source] <= set(classes)} for fold, classes in masks.items()}
+    mixed_proxy_fold = plan.get('mixed_proxy_fold')
+    if mixed_proxy_fold is not None and (mixed_proxy_fold not in masks or not plan.get('inventory_only')):
+        raise ValueError('Register one mixed proxy role in a capacity-only plan')
     used_ids, used_bytes, fingerprints = set(), set(), {}
     picks, evidence = {}, {}
     cap = plan['capacity']
@@ -182,7 +191,14 @@ def audit(plan, comparison, old, destination, digest):
             classes = visible if kind != 'proxy_holdout' else [category for category in order if category not in visible]
             pool_key = fold if kind != 'proxy_holdout' else next(key for key in masks if key != fold)
             eval_role = kind != 'fit'
-            sources = pools[pool_key] - author.keys()
+            allowed_pool = pools[pool_key]
+            mixed_pool = set()
+            if fold == mixed_proxy_fold and kind == 'proxy_holdout':
+                visible_classes, proxy_classes = set(visible), set(classes)
+                mixed_pool = {source for source, counts in support.items()
+                              if visible_classes.intersection(counts) and proxy_classes.intersection(counts)}
+                allowed_pool = allowed_pool | mixed_pool
+            sources = allowed_pool - author.keys()
             excluded_alias = author_alias | history_alias if eval_role else author_alias
             excluded_bytes = author_hashes | history_hashes if eval_role else author_hashes
             sources = {source for source in sources if alias(source) not in excluded_alias | used_ids}
@@ -203,12 +219,17 @@ def audit(plan, comparison, old, destination, digest):
             minimum = cap['minimum_ordinary_holdout_instances_per_class_in_its_role'] if eval_role else 1
             selected, receipt = choose(sources, support, classes, cap[f'{kind}_images_per_fold'], minimum,
                                        available, f'{digest}:{key}')
+            if fold == mixed_proxy_fold and kind == 'proxy_holdout':
+                receipt.update(mixed_sources_available=len(sources & mixed_pool),
+                               mixed_sources_selected=len(selected.keys() & mixed_pool))
             picks[key] = classes, selected
             evidence[key] = receipt
             print(f'{key}: {receipt["images"]}/{receipt["requested_images"]} images', flush=True)
     report = dict(formal=False, plan_sha256=digest, manifest_sha256=binding['sha256'], masks=masks, evidence=evidence,
                   author_test_images=len(author), documented_history_images=len(history_sources),
                   model_forwards=0, optimizer_updates=0, final_independent_qualification=False)
+    if mixed_proxy_fold:
+        report['mixed_proxy_fold'] = mixed_proxy_fold
     if plan.get('inventory_only'):
         if not all(row['passed'] for row in evidence.values()):
             return dict(report, state='blocked', reason='registered_selection_did_not_find_a_capacity_witness')
