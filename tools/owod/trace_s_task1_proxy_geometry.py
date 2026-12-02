@@ -280,6 +280,102 @@ def prospective_inputs(args):
     return receipt
 
 
+@torch.inference_mode()
+def crossed_trace(model, data, original, device):
+    selector = model.detr.transformer.instance_proposals
+    paired = {}
+    sizes = {name: Counter() for name in ('all', 'small', 'medium', 'large')}
+    for step, (samples, targets) in enumerate(DataLoader(data, batch_size=1, collate_fn=collate_fn), 1):
+        target = targets[0]
+        image_id = int(target['image_id'])
+        height, width = target['orig_size'].tolist()
+        output = model(samples.to(device))
+        annotations = [ann for ann in data.coco.imgToAnns[image_id] if ann['id'] in original]
+        if annotations:
+            scale = output['pred_boxes'].new_tensor([width, height, width, height])
+            readings = dense_target_trace(annotations, output['geometry'], selector, scale)
+            for ann in annotations:
+                key = ann['id']
+                before, after = original[key], readings[key]
+                if key in paired or not 0 <= after['active'] <= after['shortlist'] <= after['dense'] <= 1:
+                    raise ValueError(f'Changed crossed coverage identity or proposal geometry: {key}')
+                width, height = ann['bbox'][2:]
+                area = width * height
+                size = 'small' if area < 32**2 else 'medium' if area < 96**2 else 'large'
+                paired[key] = dict(image_id=image_id, category=ann['category_id'], size=size, original=before, crossed=after)
+                for stratum in ('all', size):
+                    sizes[stratum]['targets'] += 1
+                    for stage in STAGES:
+                        old, new = before[stage] > .50, after[stage] > .50
+                        sizes[stratum].update({f'{stage}_original': old, f'{stage}_crossed': new,
+                                              f'{stage}_gained': new and not old, f'{stage}_lost': old and not new})
+        if step == 1 or step % 128 == 0:
+            print(f'Crossed {step}/{len(data)} images', flush=True)
+    if paired.keys() != original.keys():
+        raise ValueError('Crossed replay missed registered proxy targets')
+    return dict(targets=paired, sizes=sizes)
+
+
+def crossed_readout(args, plan, source, root, released, prospective, device):
+    work = checked(args.crossed_plan, args.crossed_plan_sha256)
+    budget = work['budget']
+    checked(**work['prospective_plan'])
+    baseline = checked(**work['prospective_result'])
+    if ((work['protocol'], work['task'], work['formal'], budget['maximum_model_forwards'], budget['optimizer_updates'],
+         budget['effective_batch'], budget['rtx3090_count']) != ('s-owodb', 1, False, 1024, 0, 1, 1)
+            or work['prospective_plan']['sha256'] != args.prospective_plan_sha256
+            or baseline['prospective_plan_sha256'] != args.prospective_plan_sha256
+            or baseline['formal'] or baseline['state'] != 'complete' or baseline['model_forwards'] != 1024
+            or not baseline['disparity_repeated'] or baseline['qualifying_directions']):
+        raise ValueError('Expected the sealed crossed S Task 1 diagnostic')
+    reports, forwards = {}, 0
+    for fold, other in (('visible_even', 'visible_odd'), ('visible_odd', 'visible_even')):
+        model, post, _, _ = prepare_fold(plan, other, source, root, released, prospective)
+        holdout = prospective['folds'][f'{fold}/holdout']
+        path, payload = checked_cohort(holdout, root, holdout)
+        data = build_calibration_dataset(root, path, lightweight=True)
+        base = baseline['folds'][fold]
+        archived = checked(base['path'], base['sha256'])
+        annotations = {ann['id']: ann for ann in payload['annotations']}
+        original = {}
+        for row in archived['targets']:
+            if row['role'] != 'released_masked_proxy' or row['miss_bucket'] != BUCKETS[2]:
+                continue
+            key = row['annotation_id']
+            ann = annotations[key]
+            if (ann['image_id'] != row['image_id'] or ann['category_id'] != row['category']
+                    or ann['category_id'] not in post.known_ids or key in original):
+                raise ValueError(f'Changed sealed target role when crossing {fold}: {key}')
+            original[key] = archived['proposal_max_iou'][str(key)]
+        expected = base['dense_coverage']['fixed_proxy_miss_bucket']
+        if (len(data) != 512 or len(original) != expected['targets'] or not original
+                or any(sum(row[stage] > .50 for row in original.values()) != expected['hits'][stage] for stage in STAGES)):
+            raise ValueError(f'Changed archived proxy miss bucket in {fold}')
+        if args.preflight:
+            reports[fold] = dict(images=len(data), targets=len(original), checkpoint_fold=other)
+        else:
+            report = crossed_trace(model.to(device), data, original, device)
+            artifact = args.output / f'{fold}.json'
+            write_json(artifact, report)
+            total = report['sizes']['all']
+            reports[fold] = dict(path=str(artifact), sha256=file_sha256(artifact), sizes=report['sizes'], checkpoint_fold=other,
+                                 dense_difference=(total['dense_crossed'] - total['dense_original']) / total['targets'])
+            forwards += len(data)
+        del model
+    if not args.preflight and forwards != 1024:
+        raise ValueError('Crossed geometry forward budget changed')
+    decision = None
+    if not args.preflight:
+        deltas = [row['dense_difference'] for row in reports.values()]
+        if all(delta >= .10 for delta in deltas):
+            decision = 'separate_within_fold_supervision_study'
+        elif all(abs(delta) < .05 for delta in deltas):
+            decision = 'characterize_image_and_category_mix'
+    return dict(state='complete', formal=False, crossed_plan_sha256=args.crossed_plan_sha256,
+                prospective_plan_sha256=args.prospective_plan_sha256, model_forwards=forwards,
+                optimizer_updates=0, folds=reports, decision=decision)
+
+
 def main():
     parser = ArgumentParser(description=__doc__)
     parser.add_argument('--plan', type=Path, required=True)
@@ -293,12 +389,16 @@ def main():
     parser.add_argument('--archived-trace', type=Path)
     parser.add_argument('--prospective-plan', type=Path)
     parser.add_argument('--prospective-plan-sha256')
+    parser.add_argument('--crossed-plan', type=Path)
+    parser.add_argument('--crossed-plan-sha256')
     args = parser.parse_args()
     dense_args = (args.dense_plan, args.dense_plan_sha256, args.archived_trace)
     if any(dense_args) and not all(dense_args):
         parser.error('Dense coverage requires the hashed plan and archived native trace')
     if bool(args.prospective_plan) != bool(args.prospective_plan_sha256) or (args.prospective_plan and any(dense_args)):
         parser.error('Prospective coverage requires its own hashed plan')
+    if bool(args.crossed_plan) != bool(args.crossed_plan_sha256) or (args.crossed_plan and not args.prospective_plan):
+        parser.error('Crossed coverage requires the prospective and crossed plan digests')
     plan = checked(args.plan, args.plan_sha256)
     if (plan['protocol'], plan['task'], plan['formal'], plan['budget']['model_forwards'],
         plan['budget']['optimizer_updates']) != ('s-owodb', 1, False, 2048, 0):
@@ -328,6 +428,11 @@ def main():
         path = args.output / ('preflight.json' if args.preflight else 'comparison.json')
         if path.exists():
             raise FileExistsError(path)
+        if args.crossed_plan:
+            report = crossed_readout(args, plan, source, root, set(manifest['stages'][0]['classes']), prospective, device)
+            write_json(path, report)
+            print(path, flush=True)
+            return
         reports, proxy, stratified = {}, {}, {}
         forwards = 0
         for fold in ('visible_even', 'visible_odd'):
