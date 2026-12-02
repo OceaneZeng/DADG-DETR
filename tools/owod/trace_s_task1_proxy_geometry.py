@@ -32,7 +32,7 @@ BUCKETS = (
 STAGES = ('dense', 'shortlist', 'active')
 
 
-def prepare_fold(plan, fold, source, root, released):
+def prepare_fold(plan, fold, source, root, released, prospective=None):
     ref = plan['folds'][fold]
     settings = checked(**ref['settings'])
     settings['device'] = 'cpu'
@@ -54,9 +54,28 @@ def prepare_fold(plan, fold, source, root, released):
             or report['fold'] != fold or report['plan_sha256'] != plan['reference_plan']['sha256']
             or report['checkpoint_sha256'] != ref['checkpoint']['sha256'] or not report['passed']):
         raise ValueError(f'Changed fixed S Task 1 reference: {fold}')
+    heldout_path = Path(ref['heldout']['path'])
+    image_count = 1024
+    if prospective is not None:
+        visible, proxy = [prospective['folds'][f'{fold}/{role}'] for role in roles]
+        merged = prospective['folds'][f'{fold}/holdout']
+        heldout_path, holdout = checked_cohort(merged, root, merged)
+        cohorts = [checked(entry['path'], entry['sha256']) for entry in (visible, proxy)]
+        for key in ('images', 'annotations', 'categories'):
+            if holdout[key] != sorted(cohorts[0][key] + cohorts[1][key], key=lambda row: row['id']):
+                raise ValueError(f'Changed prospective {fold} holdout {key}')
+        visible_classes = set(official_scope['visible'])
+        for entry, categories in zip(cohorts, (visible_classes, released - visible_classes), strict=True):
+            if {ann['category_id'] for ann in entry['annotations']} != categories:
+                raise ValueError(f'Changed prospective {fold} class roles')
+        if (visible['images'], proxy['images'], merged['images']) != (128, 384, 512):
+            raise ValueError(f'Changed prospective {fold} image budget')
+        image_count = merged['images']
+        settings['owod_evaluation'] = dict(specification, test_split='s_task1_prospective_training_source',
+                                           image_source_ids=merged['source_ids'])
     # The native runner uses the lightweight validation transform independently of the backbone.
-    data = build_calibration_dataset(root, Path(ref['heldout']['path']), lightweight=True)
-    if len(data) != 1024:
+    data = build_calibration_dataset(root, heldout_path, lightweight=True)
+    if len(data) != image_count:
         raise ValueError(f'Changed fixed scoring image count: {fold}')
     checkpoint = torch.load(verified(ref['checkpoint']), map_location='cpu', weights_only=True)
     identity = checkpoint['identity']
@@ -155,9 +174,10 @@ def dense_summary(rows, maxima):
 
 
 @torch.inference_mode()
-def trace(model, post, data, settings, device, expected, dense_reference=None):
+def trace(model, post, data, settings, device, expected, dense_reference=None, *, measure_dense=False):
     predictions, rows = {}, []
     frozen_rows = {} if dense_reference is None else {row['annotation_id']: row for row in dense_reference['targets']}
+    measure_dense = measure_dense or dense_reference is not None
     maxima = {}
     for index, (samples, targets) in enumerate(DataLoader(data, batch_size=1, collate_fn=collate_fn), 1):
         target = targets[0]
@@ -175,9 +195,9 @@ def trace(model, post, data, settings, device, expected, dense_reference=None):
             if not any(ann.get(flag) for flag in ('difficult', 'iscrowd', 'ignore')):
                 traced = target_trace(ann, encoder, decoder, slots, emitted, labels, post.known_ids)
                 rows.append(traced)
-                if dense_reference is not None:
-                    if traced != frozen_rows.get(ann['id']):
-                        raise ValueError(f'Archived geometry attribution differs for {ann["id"]}')
+                if dense_reference is not None and traced != frozen_rows.get(ann['id']):
+                    raise ValueError(f'Archived geometry attribution differs for {ann["id"]}')
+                if measure_dense:
                     if traced['role'] == 'visible' or traced['miss_bucket'] == BUCKETS[2]:
                         dense_annotations.append(ann)
         if dense_annotations:
@@ -185,22 +205,26 @@ def trace(model, post, data, settings, device, expected, dense_reference=None):
                                              model.detr.transformer.instance_proposals, scale))
         if index == 1 or index % 128 == 0:
             print(f'Traced {index}/{len(data)} images', flush=True)
+    if predictions.keys() != set(data.ids):
+        raise ValueError('Native predictions did not cover the sealed cohort')
     metrics = evaluate_author_benchmark(predictions, data.coco, post.known_ids, [], post.known_ids, settings['owod_evaluation'])
-    expected_metrics = expected['terminal_metrics']
-    if metrics.keys() != expected_metrics.keys() or any(
-            not isclose(value, expected_metrics[key], abs_tol=1e-10, rel_tol=0) for key, value in metrics.items()):
-        raise ValueError(f'Native terminal metrics differ from the archived replay: {metrics}')
+    if expected is not None:
+        expected_metrics = expected['terminal_metrics']
+        if metrics.keys() != expected_metrics.keys() or any(
+                not isclose(value, expected_metrics[key], abs_tol=1e-10, rel_tol=0) for key, value in metrics.items()):
+            raise ValueError(f'Native terminal metrics differ from the archived replay: {metrics}')
     summaries = {}
-    for role, baseline in expected['target_coverage'].items():
+    for role in ('visible', 'released_masked_proxy'):
         subset = [row for row in rows if row['role'] == role]
         outcomes = Counter('correctly_typed_emitted_geometry' if row['correct_typed_top50']
                            else 'emitted_geometry_different_label' if row['any_emitted_geometry']
                            else 'no_emitted_geometry' for row in subset)
-        if dict(outcomes, ordinary_targets=len(subset)) != baseline:
+        counts = dict(outcomes, ordinary_targets=len(subset))
+        if expected is not None and counts != expected['target_coverage'][role]:
             raise ValueError(f'Native target attribution differs from the archived {role} replay')
         buckets = Counter(row['miss_bucket'] for row in subset if row['miss_bucket'])
         summaries[role] = dict(
-            native_target_counts=baseline, typed_misses=sum(buckets.values()),
+            native_target_counts=counts, typed_misses=sum(buckets.values()),
             miss_buckets={name: buckets[name] for name in BUCKETS},
             encoder_hits=sum(row['encoder_hit'] for row in subset),
             decoder_any_query_hits=[sum(row['decoder_any_query_hits'][i] for row in subset) for i in range(settings['dec_layers'])],
@@ -208,9 +232,9 @@ def trace(model, post, data, settings, device, expected, dense_reference=None):
                                for i in range(settings['dec_layers'])],
         )
     report = dict(metrics=metrics, target_geometry=summaries, targets=rows)
-    if dense_reference is not None:
-        if report != dense_reference:
-            raise ValueError('The native metrics, target order or geometry summary differs from the archived trace')
+    if dense_reference is not None and report != dense_reference:
+        raise ValueError('The native metrics, target order or geometry summary differs from the archived trace')
+    if measure_dense:
         report['dense_coverage'] = dense_summary(rows, maxima)
         report['proposal_max_iou'] = maxima
     return report
@@ -239,6 +263,23 @@ def dense_baselines(args, plan):
     return reports
 
 
+def prospective_inputs(args):
+    plan = checked(args.prospective_plan, args.prospective_plan_sha256)
+    budget = plan['budget']
+    if ((plan['protocol'], plan['task'], plan['formal'], plan['parent_trace_plan']['sha256'])
+            != ('s-owodb', 1, False, args.plan_sha256)
+            or (budget['model_forwards'], budget['optimizer_updates'], budget['effective_batch'],
+                budget['rtx3090_count'], budget['images_per_fold']) != (1024, 0, 1, 1, 512)):
+        raise ValueError('Expected the registered prospective S Task 1 replay')
+    receipt = checked(**plan['materialization'])
+    old = checked(**plan['previous_size_readout'])['size_effect']
+    if ((receipt['state'], receipt['formal'], receipt['content_disjoint'], receipt['witness_images'])
+            != ('complete', False, True, 1024) or old['outcome'] != 'residual_fold_difference'
+            or old['standardized']['visible_even'] <= old['standardized']['visible_odd']):
+        raise ValueError('Changed prospective cohort or historical disparity evidence')
+    return receipt
+
+
 def main():
     parser = ArgumentParser(description=__doc__)
     parser.add_argument('--plan', type=Path, required=True)
@@ -250,10 +291,14 @@ def main():
     parser.add_argument('--dense-plan', type=Path)
     parser.add_argument('--dense-plan-sha256')
     parser.add_argument('--archived-trace', type=Path)
+    parser.add_argument('--prospective-plan', type=Path)
+    parser.add_argument('--prospective-plan-sha256')
     args = parser.parse_args()
     dense_args = (args.dense_plan, args.dense_plan_sha256, args.archived_trace)
     if any(dense_args) and not all(dense_args):
         parser.error('Dense coverage requires the hashed plan and archived native trace')
+    if bool(args.prospective_plan) != bool(args.prospective_plan_sha256) or (args.prospective_plan and any(dense_args)):
+        parser.error('Prospective coverage requires its own hashed plan')
     plan = checked(args.plan, args.plan_sha256)
     if (plan['protocol'], plan['task'], plan['formal'], plan['budget']['model_forwards'],
         plan['budget']['optimizer_updates']) != ('s-owodb', 1, False, 2048, 0):
@@ -263,6 +308,9 @@ def main():
     native = checked(args.native_reference_plan, plan['reference_plan']['sha256'])
     expected = checked(args.native_replay, plan['native_replay']['sha256'])
     dense = dense_baselines(args, plan) if args.dense_plan is not None else {}
+    prospective = prospective_inputs(args) if args.prospective_plan else None
+    if prospective:
+        from tools.analysis.s_task1_dense_size_readout import size_effect, stratify
     extension = Path(MSDA.__file__).resolve()
     if extension.parent != Path.cwd() or file_sha256(extension) != native['server_inputs']['extension_sha256']:
         raise ValueError('Use the registered repository CUDA extension')
@@ -280,24 +328,30 @@ def main():
         path = args.output / ('preflight.json' if args.preflight else 'comparison.json')
         if path.exists():
             raise FileExistsError(path)
-        reports, proxy = {}, {}
+        reports, proxy, stratified = {}, {}, {}
         forwards = 0
         for fold in ('visible_even', 'visible_odd'):
-            model, post, data, settings = prepare_fold(plan, fold, source, root, set(manifest['stages'][0]['classes']))
+            model, post, data, settings = prepare_fold(plan, fold, source, root, set(manifest['stages'][0]['classes']), prospective)
             if args.preflight:
                 reports[fold] = dict(images=len(data), native_eval_transform='lightweight', model_loaded_strictly=True)
             else:
-                report = trace(model.to(device), post, data, settings, device, expected['folds'][fold], dense.get(fold))
+                replay = None if prospective else expected['folds'][fold]
+                report = trace(model.to(device), post, data, settings, device, replay, dense.get(fold),
+                               measure_dense=prospective is not None)
                 artifact = args.output / f'{fold}.json'
                 write_json(artifact, report)
                 reports[fold] = dict(path=str(artifact), sha256=file_sha256(artifact),
                                      metrics=report['metrics'], target_geometry=report['target_geometry'])
-                if dense:
+                if dense or prospective:
                     reports[fold]['dense_coverage'] = report['dense_coverage']
+                if prospective:
+                    entry = prospective['folds'][f'{fold}/holdout']
+                    holdout = checked(entry['path'], entry['sha256'])
+                    stratified[fold] = stratify(report, holdout, report['dense_coverage'])
                 proxy[fold] = report['target_geometry']['released_masked_proxy']
                 forwards += len(data)
             del model
-        if not args.preflight and forwards != plan['budget']['model_forwards']:
+        if not args.preflight and forwards != (1024 if prospective else plan['budget']['model_forwards']):
             raise ValueError('Frozen forward budget changed')
         directions = [bucket for bucket in BUCKETS if proxy and all(
             row['miss_buckets'][bucket] >= 100 and 5 * row['miss_buckets'][bucket] >= 3 * row['typed_misses']
@@ -305,13 +359,23 @@ def main():
         result = dict(state='complete', formal=False, plan_sha256=args.plan_sha256, model_forwards=forwards,
                       optimizer_updates=0, folds=reports, qualifying_directions=directions,
                       slot_semantics='The chosen encoder box supplies a center reference and features to that decoder slot.')
+        if dense or prospective:
+            result['qualifying_directions'] = []
         if dense:
-            result.update(dense_plan_sha256=args.dense_plan_sha256, qualifying_directions=[])
+            result['dense_plan_sha256'] = args.dense_plan_sha256
+        if prospective:
+            result['prospective_plan_sha256'] = args.prospective_plan_sha256
+        if stratified:
+            reading = size_effect(stratified)
+            adjusted = reading.get('standardized')
+            repeated = None if adjusted is None else adjusted['visible_even'] - adjusted['visible_odd'] >= .10
+            result.update(stratified=stratified, size_effect=reading, disparity_repeated=repeated)
+        if dense or prospective:
             if not args.preflight:
                 fixed = [entry['dense_coverage']['fixed_proxy_miss_bucket'] for entry in reports.values()]
-                if all(5 * row['hits']['dense'] >= 3 * row['targets'] for row in fixed):
+                if all(row['targets'] and 5 * row['hits']['dense'] >= 3 * row['targets'] for row in fixed):
                     result['qualifying_directions'] = ['proposal_selection']
-                elif all(5 * row['hits']['dense'] <= 2 * row['targets'] for row in fixed):
+                elif all(row['targets'] and 5 * row['hits']['dense'] <= 2 * row['targets'] for row in fixed):
                     result['qualifying_directions'] = ['dense_proposal_geometry']
         write_json(path, result)
         print(path, flush=True)

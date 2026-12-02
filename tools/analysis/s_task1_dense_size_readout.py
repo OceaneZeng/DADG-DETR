@@ -28,7 +28,7 @@ def stratify(trace, holdout, expected):
     if len(targets) != len(annotations) or {row['annotation_id'] for row in targets} != annotations.keys():
         raise ValueError('Archived trace and holdout have different annotation identities')
     counts = {group: {size: Counter() for size in SIZES} for group in GROUPS}
-    maxima = trace['proposal_max_iou']
+    maxima = {int(key): values for key, values in trace['proposal_max_iou'].items()}
     used = set()
     for row in targets:
         key = row['annotation_id']
@@ -41,8 +41,8 @@ def stratify(trace, holdout, expected):
             group = 'fixed_proxy_miss_bucket'
         else:
             continue
-        used.add(str(key))
-        dense, shortlist, active = [maxima[str(key)][stage] for stage in STAGES]
+        used.add(key)
+        dense, shortlist, active = [maxima[key][stage] for stage in STAGES]
         if not 0 <= active <= shortlist <= dense <= 1 or (active > .5) != row['encoder_hit']:
             raise ValueError(f'Changed nested proposal coverage: {key}')
         width, height = annotation['bbox'][2:]
