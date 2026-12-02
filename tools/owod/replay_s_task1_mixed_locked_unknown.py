@@ -19,7 +19,63 @@ from tools.owod.protocol import file_sha256, resolve_image_root
 from tools.owod.reevaluate_m_task1_locked_unknown import PREDICTION_FIELDS, select_locked_unknown
 from tools.owod.run_s_task1_fresh_reference import atomic_torch_save, checked_cohort
 from tools.owod.screening_data import write_json
+from util.box_ops import box_cxcywh_to_xyxy, box_iou
 from util.misc import collate_fn
+
+
+def select_native_representative_refill(post, values, size, visible, canonical):
+    indexed = post(values, size.reshape(1, 2), include_top_indices=True)[0]
+    probabilities, categories, raw = post.candidate_scores(values)
+    top = indexed['top_indices']
+    if (categories.tolist() != [*visible, 91] or top.numel() != 50
+            or not torch.equal(indexed['scores'], probabilities.flatten()[top])
+            or any(not torch.equal(indexed[key], canonical[key]) for key in PREDICTION_FIELDS)):
+        raise ValueError('Expected exact native focal Top-50 output')
+    native = {key: canonical[key].detach().cpu() for key in PREDICTION_FIELDS}
+    unknown = native['labels'] == 91
+    native_ids = (top[indexed['labels'] == 91] // categories.numel()).tolist()
+    quality, raw = values['geometry_quality'][0], raw[0]
+    if quality.shape != raw.shape or not torch.isfinite(quality).all() or not ((quality >= 0) & (quality <= 1)).all():
+        raise ValueError('Invalid localization quality for representative refill')
+    ranking = (raw * quality).argsort(descending=True, stable=True).tolist()
+    raw = raw.cpu()
+    if not torch.equal(native['scores'][unknown], raw[native_ids]):
+        raise ValueError('The native unknown scores changed')
+
+    decoder = values['pred_boxes'][0]
+    normalized = box_cxcywh_to_xyxy(decoder.cpu())
+    conflicts = box_iou(normalized, normalized)[0].numpy() > .5
+    representatives, redundant = [], []
+    for query in native_ids:
+        if conflicts[query, representatives].any():
+            redundant.append(query)
+        else:
+            representatives.append(query)
+    occupied = set(native_ids)
+    refills = []
+    for query in ranking:
+        if len(refills) == len(redundant):
+            break
+        if query not in occupied and not conflicts[query, representatives + refills].any():
+            refills.append(query)
+
+    selection = dict(changed=len(refills), fallback=len(refills) < len(redundant),
+                     native_representatives=len(representatives), redundant_native_slots=len(redundant))
+    if not refills:
+        return native, native, selection
+    # Fill the weakest redundant slots first and keep stronger duplicates if needed.
+    replaced = set(redundant[-len(refills):])
+    chosen = torch.tensor([query for query in native_ids if query not in replaced] + refills)
+    chosen = chosen[raw[chosen].argsort(descending=True, stable=True)]
+    if len(chosen.unique()) != len(native_ids) or not set(representatives) <= set(chosen.tolist()):
+        raise ValueError('Representative refill changed the quota or discarded a native representative')
+    h, w = size.unbind()
+    absolute = (box_cxcywh_to_xyxy(decoder) * torch.stack((w, h, w, h))).cpu()
+    if not torch.equal(native['boxes'][unknown], absolute[native_ids]):
+        raise ValueError('Native unknown box coordinates changed')
+    candidate = {key: value.clone() for key, value in native.items()}
+    candidate['scores'][unknown], candidate['boxes'][unknown] = raw[chosen], absolute[chosen]
+    return native, candidate, selection
 
 
 def duplicate_matches(predictions, coco, visible, threshold):
@@ -138,7 +194,7 @@ def prepare_model(plan, fold, visible, device):
 
 
 @torch.inference_mode()
-def score_fold(fold, model, post, dataset, entry, visible, evaluation, device, gate, output):
+def score_fold(fold, model, post, dataset, entry, visible, evaluation, device, plan, selector, output):
     evaluation = dict(evaluation, test_split='sealed_s_task1_mixed_training_source', duplicate_test_entries=0,
                       image_source_ids=entry['source_ids'])
     predictions, selections = dict(native={}, candidate={}), {}
@@ -148,7 +204,7 @@ def score_fold(fold, model, post, dataset, entry, visible, evaluation, device, g
         size = targets[0]['orig_size'].view(1, 2).to(device)
         values = model(samples.to(device))
         canonical = post(values, size)[0]
-        native, candidate, selection = select_locked_unknown(post, values, size[0], visible, canonical)
+        native, candidate, selection = selector(post, values, size[0], visible, canonical)
         known = native['labels'] != 91
         if (not torch.equal(native['labels'], candidate['labels'])
                 or any(not torch.equal(native[key][known], candidate[key][known]) for key in PREDICTION_FIELDS)):
@@ -159,7 +215,7 @@ def score_fold(fold, model, post, dataset, entry, visible, evaluation, device, g
             print(f'Evaluating {fold} {step}/{len(dataset)} images', flush=True)
     if set(selections) != set(dataset.ids):
         raise ValueError(f'Incomplete fold {fold}')
-    result = compare(predictions, dataset, visible, evaluation, selections, gate)
+    result = compare(predictions, dataset, visible, evaluation, selections, plan['gate'])
     atomic_torch_save(predictions, output / f'{fold}-predictions.pt')
     return dict(result, images=len(dataset), mixed_images=entry['mixed_images'],
                 proxy_class_size_support=entry['proxy_class_size_support'])
@@ -176,6 +232,9 @@ def main():
     if (plan['protocol'], plan['task'], plan['formal'], plan['optimizer_updates'], plan['model_forwards']) != (
             's-owodb', 1, False, 0, 1024):
         raise ValueError('Expected the registered fixed S Task 1 frozen ranking replay')
+    selection_rule = plan.get('selection_rule', 'locked_geometry_rank')
+    selector = {'locked_geometry_rank': select_locked_unknown,
+                'native_representative_refill': select_native_representative_refill}[selection_rule]
     if Path(MSDA.__file__).resolve().parent != Path.cwd() or file_sha256(Path(MSDA.__file__)) != plan['extension_sha256']:
         raise ValueError('Use the pinned sm_86 extension at the repository root')
     device = torch.device('cpu' if options.preflight else 'cuda:0')
@@ -197,11 +256,11 @@ def main():
                                      mixed_images=entry['mixed_images'])
             else:
                 results[fold] = score_fold(fold, model, post, dataset, entry, visible, evaluation, device,
-                                           plan['gate'], options.output)
+                                           plan, selector, options.output)
             del model
             print(f'Finished {fold}', flush=True)
         result = dict(state='complete', plan_sha256=options.plan_sha256, formal=False, optimizer_updates=0, folds=results,
-                      model_forwards=0 if options.preflight else 1024)
+                      model_forwards=0 if options.preflight else 1024, selection_rule=selection_rule)
         if not options.preflight:
             result['passed'] = all(row['passed'] for row in results.values())
         write_json(options.output / name, result)
