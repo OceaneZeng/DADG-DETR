@@ -1,7 +1,7 @@
 """Run a registered M Task 1 comparison on sealed masked folds."""
 
 from argparse import ArgumentParser, Namespace
-from collections import Counter
+from collections import Counter, defaultdict
 import os
 from pathlib import Path
 import subprocess
@@ -16,7 +16,7 @@ from models.graph_local.discovery import build
 from models.ops.functions.ms_deform_attn_func import MSDA
 from models.owod_benchmark_eval import evaluate_author_benchmark, overlaps
 from tools.owod.gnn_calibration import atomic_torch_save, build_calibration_dataset, set_seed
-from tools.owod.prepare_m_task2_score_holdout import alias
+from tools.owod.prepare_m_task2_score_holdout import alias, ordinary
 from tools.owod.probe_formal_top50_coverage import verified, voc_boxes
 from tools.owod.protocol import file_sha256, read_json, resolve_image_root
 from tools.owod.run_m_task1_known_iou_quality import model_fingerprint
@@ -35,11 +35,14 @@ def inputs_for(plan, output):
     manifest = read_json(manifest_path)
     receipt = read_json(verified(plan['sealed_roles']))
     spec = manifest['evaluation']
+    mixed_proxy_fold = plan.get('mixed_proxy_fold')
     if ((manifest['schema_version'], manifest['protocol'], spec['ap_mode'], spec['iou_threshold'])
             != (3, 'm-owodb', 'integral', .50) or receipt['state'] != 'complete' or receipt['formal']
             or receipt['manifest_sha256'] != plan['manifest']['sha256']
             or receipt['plan_sha256'] != plan['capacity_plan']['sha256']
             or not receipt['groups_disjoint_by_source_and_sha256'] or receipt['masks'] != plan['masks']
+            or receipt.get('mixed_proxy_fold') != mixed_proxy_fold
+            or (mixed_proxy_fold is not None and mixed_proxy_fold not in FOLDS)
             or set(receipt['roles']) != {f'{fold}/{role}' for fold in FOLDS for role in ROLES}):
         raise ValueError('Changed schema-3 M protocol or sealed roles')
     root = resolve_image_root(manifest_path, manifest)
@@ -81,6 +84,17 @@ def inputs_for(plan, output):
             identities = {alias(source) for source in record['source_ids']}
             fingerprints = set(record['image_sha256'])
             allowed = set(classes) - set(visible) if role == 'proxy_holdout' else set(visible)
+            if fold == mixed_proxy_fold and role == 'proxy_holdout':
+                by_image = defaultdict(set)
+                for ann in payload['annotations']:
+                    if ordinary(ann):
+                        by_image[ann['image_id']].add(ann['category_id'])
+                supported = [by_image[image_id] for image_id in record['image_ids']]
+                mixed_count = sum(bool(labels.intersection(visible)) for labels in supported)
+                if (any(not labels.intersection(allowed) for labels in supported)
+                        or mixed_count != plan['expected_mixed_proxy_images']):
+                    raise ValueError(f'Changed ordinary mixed proxy support on {fold}')
+                allowed = set(classes)
             if (len(identities) != role_sizes[role]
                     or len(fingerprints) != len(identities) or identities & seen or seen_bytes & fingerprints
                     or not set(record['source_ids']) <= official
@@ -94,6 +108,12 @@ def inputs_for(plan, output):
                 payloads[role] = payload
         holdout = {key: sorted([row for role in payloads.values() for row in role[key]], key=lambda row: row['id'])
                    for key in ('images', 'annotations', 'categories')}
+        if fold == mixed_proxy_fold:
+            categories = {row['id']: row for row in payloads['proxy_holdout']['categories']}
+            if (categories.keys() != set(classes)
+                    or any(categories.get(row['id']) != row for row in payloads['visible_holdout']['categories'])):
+                raise ValueError(f'Changed shared category definitions on {fold}')
+            holdout['categories'] = [categories[key] for key in sorted(categories)]
         if any(len({row['id'] for row in rows}) != len(rows) for rows in holdout.values()):
             raise ValueError(f'Repeated record in the sealed holdout: {fold}')
         holdout_path = output / fold / 'holdout.json'
@@ -241,10 +261,29 @@ def main(*, source_commit=None):
     parser.add_argument('--plan', required=True)
     parser.add_argument('--plan-sha256', required=True)
     parser.add_argument('--output', type=Path, required=True)
-    parser.add_argument('--preflight', action='store_true')
+    mode = parser.add_mutually_exclusive_group()
+    mode.add_argument('--preflight', action='store_true')
+    mode.add_argument('--cohort-preflight', action='store_true')
     cli = parser.parse_args()
     plan = read_json(verified(dict(path=cli.plan, sha256=cli.plan_sha256)))
     budget = plan['budget']
+    if cli.cohort_preflight:
+        if (plan['protocol'], plan['task'], plan['formal'], plan['scope']) != (
+                'm-owodb', 1, False, 'cohort_preflight_only'):
+            raise ValueError('Expected the registered M Task 1 loader preflight')
+        cli.output.mkdir(parents=True, exist_ok=True)
+        with FileLock(str(cli.output / 'run.lock'), timeout=0):
+            report = cli.output / 'cohort-preflight.json'
+            if report.exists():
+                raise FileExistsError(report)
+            cohorts = inputs_for(plan, cli.output)
+            panels = {fold: dict(fit_images=len(train), holdout_images=len(data),
+                                 annotations=len(data.coco.anns), categories=len(data.coco.cats),
+                                 holdout_sha256=file_sha256(Path(settings.val_ann)))
+                      for fold, (settings, train, data) in cohorts.items()}
+            write_json(report, dict(state='complete', formal=False, plan_sha256=cli.plan_sha256,
+                                    model_forwards=0, optimizer_updates=0, folds=panels))
+        return
     if ((plan['protocol'], plan['task'], plan['formal'], budget['arms'], budget['rounds_per_arm'],
          budget['effective_batch'], budget['optimizer_steps_per_arm']) != ('m-owodb', 1, False, 4, 8, 2, 8192)):
         raise ValueError('Expected the registered four-arm M Task 1 masked diagnostic')
