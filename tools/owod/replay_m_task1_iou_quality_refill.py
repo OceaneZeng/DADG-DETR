@@ -33,20 +33,34 @@ def seal_panels(plan, manifest, paths, image_root, output):
     author = read_json(paths['full_val'])['images']
     images = {row['id']: row for row in release['images']}
     classes = manifest['stages'][0]['classes']
-    labels = defaultdict(set)
+    labels = defaultdict(Counter)
     for ann in release['annotations']:
         if ordinary(ann):
-            labels[ann['image_id']].add(ann['category_id'])
+            labels[ann['image_id']][ann['category_id']] += 1
     blocked = {alias(row['owod_source_id']) for row in author}
+    unrelated_fit_sources = set()
+
+    def add_roles(roles, separate_fit_roles):
+        if any(name not in roles or not name.endswith('/fit') for name in separate_fit_roles):
+            raise ValueError('Only explicitly identified unrelated fit roles can enter the alternate pool')
+        for name, sources in roles.items():
+            destination = unrelated_fit_sources if name in separate_fit_roles else blocked
+            destination.update(map(alias, sources))
+
     for pin in plan['score_history']:
         history = read_json(verified(pin))
-        blocked.update(alias(source) for sources in history['source_ids_by_role'].values() for source in sources)
+        add_roles(history['source_ids_by_role'], pin.get('allow_unrelated_fit_roles', ()))
     for pin in plan['excluded_role_seals']:
         seal = read_json(verified(pin))
-        blocked.update(alias(source) for role in seal['roles'].values() for source in role['source_ids'])
+        add_roles({name: role['source_ids'] for name, role in seal['roles'].items()},
+                  pin.get('allow_unrelated_fit_roles', ()))
+    for fit in plan['fit'].values():
+        blocked.update(alias(row['owod_source_id']) for row in read_json(verified(fit))['images'])
     author_and_train = [*author, *images.values()]
     blocked_bytes = {file_sha256(image_root / row['file_name']) for row in author_and_train
                      if alias(row['owod_source_id']) in blocked}
+    unrelated_fit_bytes = {file_sha256(image_root / row['file_name']) for row in images.values()
+                           if alias(row['owod_source_id']) in unrelated_fit_sources - blocked}
     candidates, seen_bytes, seen_sources = [], set(), set()
     seed = plan['seed']
     order = sorted(labels, key=lambda image_id: sha256(f'{seed}:{images[image_id]["owod_source_id"]}'.encode()).digest())
@@ -61,14 +75,17 @@ def seal_panels(plan, manifest, paths, image_root, output):
             seen_sources.add(source)
             seen_bytes.add(digest)
 
-    size, minimum, mixed_minimum = (plan[k] for k in ('images_per_fold', 'min_class_images', 'min_mixed_images'))
+    size = plan['images_per_fold']
+    min_images = plan['min_class_images']
+    min_instances = plan['min_class_instances']
+    min_mixed = plan['min_mixed_images']
     count = len(candidates)
     if count < 2 * size:
         raise ValueError(f'Only {count} byte- and source-disjoint candidates for {2 * size} panel slots')
     # Each image goes into at most one fold. Both panels retain all released classes.
-    stride = len(classes) + 2
+    stride = 2 * len(classes) + 2
     constraints = lil_matrix((count + 2 * stride, 2 * count))
-    lower = np.r_[[0] * count, [size, *([minimum] * len(classes)), mixed_minimum] * 2]
+    lower = [0] * count + [size, *([min_images] * len(classes)), *([min_instances] * len(classes)), min_mixed] * 2
     upper = np.r_[[1] * count, [size, *([np.inf] * (stride - 1))] * 2]
     priorities = np.random.default_rng(seed).uniform(size=2 * count)
     for fold_index, fold in enumerate(FOLDS):
@@ -80,13 +97,18 @@ def seal_panels(plan, manifest, paths, image_root, output):
             constraints[i, col] = constraints[offset, col] = 1
             for j, category in enumerate(classes, 1):
                 constraints[offset + j, col] = category in cats
-            constraints[offset + stride - 1, col] = bool(cats & visible and cats - visible)
+                constraints[offset + len(classes) + j, col] = cats[category]
+            constraints[offset + stride - 1, col] = bool(cats.keys() & visible and cats.keys() - visible)
     solution = milp(priorities, integrality=np.ones(2 * count), bounds=Bounds(0, 1),
                     constraints=LinearConstraint(constraints.tocsr(), lower, upper),
                     options={'time_limit': 30, 'mip_rel_gap': .02})
     if solution.x is None:
         support = Counter(category for row, _ in candidates for category in labels[row['id']])
-        raise ValueError(f'Cannot seal both panels: {solution.message}. Eligible images={count}; support={dict(support)}')
+        instances = Counter()
+        for row, _ in candidates:
+            instances.update(labels[row['id']])
+        raise ValueError(f'Cannot seal both panels: {solution.message}. Eligible images={count}; '
+                         f'class images={dict(support)}; class instances={dict(instances)}')
 
     panels, used = {}, set()
     for fold_index, fold in enumerate(FOLDS):
@@ -95,15 +117,23 @@ def seal_panels(plan, manifest, paths, image_root, output):
         source_bytes = {row['owod_source_id']: digest for row, digest in selected}
         visible = set(plan['masks'][fold])
         support = Counter(category for row, _ in selected for category in labels[row['id']])
-        mixed = sum(bool(labels[row['id']] & visible and labels[row['id']] - visible) for row, _ in selected)
-        if (len(source_bytes) != size or used & source_bytes.keys() or mixed < mixed_minimum
-                or any(support[category] < minimum for category in classes)):
+        instances = Counter()
+        mixed = 0
+        for row, _ in selected:
+            cats = labels[row['id']]
+            instances.update(cats)
+            mixed += bool(cats.keys() & visible and cats.keys() - visible)
+        if (len(source_bytes) != size or used & source_bytes.keys() or mixed < min_mixed
+                or any(support[category] < min_images or instances[category] < min_instances for category in classes)):
             raise ValueError(f'Allocation violates the registered support on {fold}')
         used.update(source_bytes)
         path = output / f'{fold}.json'
         write_json(path, subset(release, source_bytes, set(classes)))
+        reused = sum(alias(source) in unrelated_fit_sources or digest in unrelated_fit_bytes
+                     for source, digest in source_bytes.items())
         panels[fold] = dict(annotation=dict(path=str(path.resolve()), sha256=file_sha256(path)),
-                            source_bytes=source_bytes, mixed_images=mixed, ordinary_images=dict(support))
+                            source_bytes=source_bytes, mixed_images=mixed, ordinary_images=dict(support),
+                            ordinary_instances=dict(instances), unrelated_fit_exposed_images=reused)
     return panels, count
 
 
