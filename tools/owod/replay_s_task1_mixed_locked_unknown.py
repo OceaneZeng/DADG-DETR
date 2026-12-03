@@ -205,7 +205,7 @@ def prepare_model(plan, fold, visible, device):
 
 @torch.inference_mode()
 def score_fold(fold, model, post, dataset, entry, visible, evaluation, device, plan, selector, output,
-               *, test_split='sealed_s_task1_mixed_training_source'):
+               *, test_split='sealed_s_task1_mixed_training_source', observe=None):
     evaluation = dict(evaluation, test_split=test_split, duplicate_test_entries=0,
                       image_source_ids=entry['source_ids'])
     predictions, selections = dict(native={}, candidate={}), {}
@@ -214,6 +214,8 @@ def score_fold(fold, model, post, dataset, entry, visible, evaluation, device, p
         image_id = int(targets[0]['image_id'])
         size = targets[0]['orig_size'].view(1, 2).to(device)
         values = model(samples.to(device))
+        if observe is not None:
+            observe(image_id, values, size[0])
         canonical = post(values, size)[0]
         native, candidate, selection = selector(post, values, size[0], visible, canonical)
         known = native['labels'] != 91
