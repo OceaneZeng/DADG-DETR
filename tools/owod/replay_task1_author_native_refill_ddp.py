@@ -23,6 +23,13 @@ from tools.owod.run_s_task1_fresh_reference import atomic_torch_save
 from tools.owod.screening_data import write_json
 
 
+AUTHORIZED_ENDPOINTS = {
+    ('s-owodb', 'frozen_author_round7_ddp', 4952, 0, False),
+    ('m-owodb', 'frozen_author_round50_ddp', 9119, 1, False),
+    ('s-owodb', 'frozen_author_round50_ddp', 4952, 0, True),
+}
+
+
 def evaluate_rank(plan, options, rank, world_size):
     manifest_path = verified(plan['manifest']).resolve()
     manifest = checked(**plan['manifest'])
@@ -38,10 +45,20 @@ def evaluate_rank(plan, options, rank, world_size):
             or Path(settings['val_ann']).resolve() != annotation
             or (settings['world_size'], settings['batch_size'], settings['num_workers']) != (world_size, 2, 4)):
         raise ValueError('Changed frozen Task 1 configuration')
+    if plan['formal'] and 'completion_marker' not in plan:
+        raise ValueError('The formal S Task 1 replay requires a completed training stage')
     if 'completion_marker' in plan:
         completion = checked(**plan['completion_marker'])
         if completion['last_epoch'] != plan['checkpoint_epoch']:
             raise ValueError('Changed formal reference completion marker')
+        if plan['formal'] and (
+                Path(plan['completion_marker']['path']).resolve() != checkpoint.with_name('training_complete.json')
+                or checkpoint.name != 'checkpoint0049.pth'
+                or (completion['epochs'], completion['last_epoch']) != (50, 49)
+                or not completion.get('stage_complete', True)
+                or settings['epochs'] != 50 or settings.get('pause_after_epochs', 0)
+                or settings.get('owod_screening') or plan.get('native_floating_tolerance', 0.) != 0.):
+            raise ValueError('Expected the completed 50-round full-data S Task 1 checkpoint and exact native gate')
     args = get_args_parser().parse_args([*plan['original_evaluation_arguments'], '--eval', '--resume', str(checkpoint),
                                        '--output_dir', str(options.output / 'official')])
     if (Path(args.owod_manifest).resolve() != manifest_path or not args.owod_discovery
@@ -97,7 +114,7 @@ def evaluate_rank(plan, options, rank, world_size):
     report = compare(predictions, dataset, visible, evaluation, selections, plan['gate'],
                      score_duplicates=weighted_duplicates if plan['protocol'] == 'm-owodb' else None)
     atomic_torch_save(predictions, options.output / 'predictions.pt')
-    write_json(options.output / 'comparison.json', dict(state='complete', formal=False, optimizer_updates=0,
+    write_json(options.output / 'comparison.json', dict(state='complete', formal=plan['formal'], optimizer_updates=0,
                protocol=plan['protocol'], task=1, checkpoint_epoch=plan['checkpoint_epoch'], model_forwards=len(selections),
                sampler_padding=padding, detector_image_count=len(selections) + padding,
                plan_sha256=options.plan_sha256, selection_rule=plan['selection_rule'], **report))
@@ -117,9 +134,9 @@ def main():
                                                         for i in range(world))
             or os.environ.get('CUDA_VISIBLE_DEVICES', '').split(',') != plan['gpu_uuids']):
         raise ValueError('Use two admitted RTX 3090 UUIDs in the registered rank order')
-    authorized = {('s-owodb', 'frozen_author_round7_ddp', 4952, 0), ('m-owodb', 'frozen_author_round50_ddp', 9119, 1)}
-    if ((plan['protocol'], plan['scope'], plan['model_forwards'], plan.get('sampler_padding', 0)) not in authorized
-            or (plan['formal'], plan['selection_rule'], plan['optimizer_updates']) != (False, 'native_representative_refill', 0)):
+    if ((plan['protocol'], plan['scope'], plan['model_forwards'], plan.get('sampler_padding', 0),
+         plan['formal']) not in AUTHORIZED_ENDPOINTS
+            or (plan['selection_rule'], plan['optimizer_updates']) != ('native_representative_refill', 0)):
         raise ValueError('Expected a registered fixed Task 1 read-only reference')
     extension = verified(dict(path=MSDA.__file__, sha256=plan['extension_sha256']))
     if extension.resolve().parent != Path.cwd():
