@@ -35,7 +35,7 @@ def author_boxes(boxes, size):
 
 
 @torch.inference_mode()
-def trace(model, post, loader, expected_batches, native_archive, known):
+def trace(model, post, loader, expected_batches, native_archive, is_target, *, require_exact_native=False):
     rows, predictions = [], {}
     parity = Counter()
     max_error = Counter()
@@ -49,18 +49,25 @@ def trace(model, post, loader, expected_batches, native_archive, known):
             raise ValueError(f'Changed historical batch identity: {image_ids}')
         sizes = torch.stack([row['orig_size'] for row in targets]).cuda()
         output = model(samples.to('cuda'))
+        if require_exact_native:
+            geometry = output['geometry']
+            boxes = [geometry['boxes'][geometry['valid']], output['pred_boxes'],
+                     *(layer['pred_boxes'] for layer in output['aux_outputs'])]
+            if any(not value.isfinite().all() for value in boxes):
+                raise ValueError(f'Nonfinite geometry for {image_ids}')
         batch_predictions = post(output, sizes)
         for i, image_id in enumerate(image_ids):
             pred = {key: batch_predictions[i][key].cpu() for key in ('boxes', 'scores', 'labels')}
             ref = native_archive[image_id]
+            if require_exact_native and any(not torch.equal(value, ref[key]) for key, value in pred.items()):
+                raise ValueError(f'Native Top-50 parity failed for image {image_id}')
             parity['same_labels_in_order'] += torch.equal(pred['labels'], ref['labels'])
             parity['same_quantized_scores'] += torch.equal(
                 (pred['scores'] * 1000).round(), (ref['scores'] * 1000).round())
             for key in ('scores', 'boxes'):
                 max_error[key] = max(max_error[key], (pred[key] - ref[key]).abs().max().item())
             predictions[image_id] = pred
-            anns = [ann for ann in loader.dataset.coco.imgToAnns[image_id]
-                    if ann['category_id'] in known and not ann.get('difficult')]
+            anns = [ann for ann in loader.dataset.coco.imgToAnns[image_id] if is_target(ann)]
             total_targets += len(anns)
             final = author_boxes(output['pred_boxes'][i], sizes[i])
             missing = [ann for ann in anns if not (overlaps(np.asarray(ann['voc_bbox']), final) > .5).any()]
@@ -138,7 +145,10 @@ def run(plan, *, preflight):
                     historical_sample_known_ap50=reference['metrics']['known_ap50'],
                     original_missing_targets=reference['known_target_attribution']['no_final_box'])
     loader = DataLoader(data, batch_sampler=[b['indices'] for b in batches], collate_fn=collate_fn, num_workers=2)
-    rows, predictions, total, parity = trace(model, post, loader, batches, archive['native'], known)
+    def is_target(ann):
+        return ann['category_id'] in known and not ann.get('difficult')
+
+    rows, predictions, total, parity = trace(model, post, loader, batches, archive['native'], is_target)
     metrics = evaluate_author_benchmark(predictions, view, known, [], known, specification)
     by_class = Counter(row['category'] for row in rows)
     old_by_class = {int(category): stats['no_final_box'] for category, stats in reference['by_class_attribution'].items()
