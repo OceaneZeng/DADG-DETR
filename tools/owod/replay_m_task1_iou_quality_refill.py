@@ -137,7 +137,7 @@ def seal_panels(plan, manifest, paths, image_root, output):
     return panels, count
 
 
-def arm_inputs(plan, fold, arm, root):
+def checked_arm_state(plan, fold, arm):
     entry = plan['participants'][fold][arm]
     args = Namespace(**read_json(verified(entry['args'])))
     endpoint = read_json(verified(entry['endpoint']))
@@ -157,6 +157,11 @@ def arm_inputs(plan, fold, arm, root):
             or Path(args.backbone_weights).resolve() != backed_by
             or bool(args.final_known_iou_quality) != (arm == 'iou_quality')):
         raise ValueError(f'Unexpected training or model identity for {fold}/{arm}')
+    return args, saved, backed_by
+
+
+def arm_inputs(plan, fold, arm, root):
+    args, saved, backed_by = checked_arm_state(plan, fold, arm)
     args.device, args.coco_path, args.backbone_weights = 'cpu', str(root), str(backed_by)
     set_seed(args.seed)
     model, _, processors = build(args)

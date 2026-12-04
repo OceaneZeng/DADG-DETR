@@ -115,28 +115,35 @@ def get_inputs(plan, fold, output):
     return args, train_data, evaluation_data
 
 
-def fit(plan, identity, args, model, criterion, dataset, device, output):
+def fit(plan, identity, args, model, criterion, dataset, device, output, *, prefix=None, lr_scale=1.):
     optimizer = optimizer_for(model, args)
     ema = make_ema(model)
-    paths = [output / f'round-{epoch + 1:02d}.pt' for epoch in range(args.epochs)]
-    complete = [i for i, path in enumerate(paths) if path.is_file()]
-    if complete != list(range(len(complete))):
+    start = prefix['rounds_done'] if prefix is not None else 0
+    paths = {epoch: output / f'round-{epoch + 1:02d}.pt' for epoch in range(start, args.epochs)}
+    complete = [epoch for epoch, path in paths.items() if path.is_file()]
+    next_epoch = start + len(complete)
+    if not paths or complete != list(range(start, next_epoch)):
         raise ValueError('Checkpoint sequence is incomplete')
     steps = len(dataset) // args.batch_size
     if steps * args.epochs != plan['schedule']['max_optimizer_steps_per_fold'] or len(dataset) % args.batch_size:
         raise ValueError('Changed admitted optimizer step budget')
     records = []
-    if complete:
-        saved = torch.load(paths[complete[-1]], map_location='cpu', weights_only=True, mmap=True)
-        if (not saved['diagnostic_only'] or saved['identity'] != identity or saved['rounds_done'] != len(complete)
-                or int(saved['ema']['ema_update_count']) != len(complete) * steps):
+    if complete or prefix is not None:
+        saved = (torch.load(paths[complete[-1]], map_location='cpu', weights_only=True, mmap=True)
+                 if complete else prefix)
+        if (not saved['diagnostic_only'] or (complete and saved['identity'] != identity)
+                or saved['rounds_done'] != next_epoch
+                or int(saved['ema']['ema_update_count']) != next_epoch * steps):
             raise ValueError('Checkpoint is incompatible with this locked run')
         model.load_state_dict(saved['model'], strict=True)
         ema.load_state_dict(saved['ema'], strict=True)
         optimizer.load_state_dict(saved['optimizer'])
-        records = saved['records']
+        records = list(saved['records'])
         del saved
-    for epoch in range(len(complete), args.epochs):
+        if not complete:
+            for group in optimizer.param_groups:
+                group['lr'] *= lr_scale
+    for epoch in range(next_epoch, args.epochs):
         seed = args.seed + 100 * (epoch + 1)
         set_seed(seed)
         loader = DataLoader(dataset, batch_size=args.batch_size, shuffle=True, num_workers=0, collate_fn=collate_fn,
@@ -154,7 +161,7 @@ def fit(plan, identity, args, model, criterion, dataset, device, output):
         atomic_torch_save(dict(identity=identity, diagnostic_only=True, rounds_done=epoch + 1, records=records,
                                model=model.state_dict(), ema=ema.state_dict(), optimizer=optimizer.state_dict()), paths[epoch])
         write_json(output / 'rounds.json', records)
-    return paths[-1]
+    return paths[args.epochs - 1]
 
 
 @torch.inference_mode()
