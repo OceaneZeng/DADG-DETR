@@ -8,29 +8,43 @@ import main as training
 
 def main():
     parser = argparse.ArgumentParser(parents=[training.get_args_parser()])
+    parser.add_argument('--recovery-start-epoch', type=int)
     args = parser.parse_args()
     if (not args.resume or args.eval or args.skip_eval or args.owod_stage != 0
-            or args.owod_phase != 'increment' or args.pause_after_epochs != 7 or args.eval_interval != 7):
-        parser.error('Expected the fixed S Task 1 round-seven recovery plan')
-    if Path(args.resume).name != 'checkpoint0004.pth':
-        parser.error('Expected the archived fifth-round checkpoint')
+            or args.owod_phase != 'increment'):
+        parser.error('Expected a fixed S Task 1 training recovery')
+    checkpoint = Path(args.resume)
+    start = args.recovery_start_epoch
+    del args.recovery_start_epoch
+    if (args.pause_after_epochs, args.eval_interval, checkpoint.name) == (7, 7, 'checkpoint0004.pth'):
+        if start not in (None, 5):
+            parser.error('The fifth-round checkpoint resumes at epoch index 5')
+        start = 5
+    elif (
+        (args.pause_after_epochs, args.eval_interval, args.epochs, args.lr_drop, checkpoint.name)
+        != (0, 50, 50, 50, 'checkpoint.pth') or start is None or not 1 <= start < 50
+    ):
+        parser.error('Expected the full S Task 1 plan and a verified pre-terminal checkpoint epoch')
 
     train_one_epoch = training.train_one_epoch
     evaluate = training.evaluate
     resumed_training = False
 
+    def check_recovery():
+        if args.owod_protocol != 's-owodb' or args.start_epoch != start:
+            raise ValueError(f'Expected S-OWODB recovery at epoch index {start}')
+
     def train_after_restore(*positional, **keyword):
         nonlocal resumed_training
-        if not resumed_training and args.start_epoch != 5:
-            raise ValueError('Expected to resume training at the start of the sixth round')
+        if not resumed_training:
+            check_recovery()
         resumed_training = True
         return train_one_epoch(*positional, **keyword)
 
     def evaluate_after_training(*positional, **keyword):
         if not resumed_training:
-            if args.start_epoch != 5:
-                raise ValueError('Unexpected epoch for the startup evaluation')
-            print('Skipping the startup evaluation of the fifth-round checkpoint.', flush=True)
+            check_recovery()
+            print(f'Skipping startup evaluation of checkpoint epoch index {start - 1}.', flush=True)
             return None, None
         return evaluate(*positional, **keyword)
 
