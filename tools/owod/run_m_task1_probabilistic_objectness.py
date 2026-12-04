@@ -1,0 +1,190 @@
+"""Fit query-space objectness on sealed masked M Task 1 training cohorts."""
+from argparse import ArgumentParser
+from collections import Counter
+import os
+from pathlib import Path
+import subprocess
+
+from filelock import FileLock
+import torch
+from torch import nn
+
+from models.graph_local.discovery import balanced_bce, build
+from models.graph_local.discovery_candidates import flip_samples, mine_candidates
+from models.ops.functions.ms_deform_attn_func import MSDA
+from tools.owod.diagnose_learning import make_loader
+from tools.owod.gnn_calibration import atomic_torch_save, set_seed
+from tools.owod.prepare_s_task1_diagnostic_rosters import checked
+from tools.owod.probe_formal_top50_coverage import verified
+from tools.owod.protocol import file_sha256, resolve_image_root
+from tools.owod.replay_m_task1_iou_quality_refill import FOLDS, METRICS, checked_arm_state
+from tools.owod.replay_s_task1_mixed_locked_unknown import score_fold, select_native_representative_refill
+from tools.owod.screening_data import subset, write_json
+
+
+class QueryObjectness(nn.Module):
+    """Calibrate diagonal Gaussian query energy against trusted proposals."""
+
+    def __init__(self, dimensions):
+        super().__init__()
+        self.location = nn.Parameter(torch.zeros(dimensions))
+        self.log_variance = nn.Parameter(torch.zeros(dimensions))
+        self.bias = nn.Parameter(torch.zeros(()))
+
+    def forward(self, features):
+        log_var = self.log_variance.clamp(-4., 4.)
+        energy = .5 * ((features - self.location).square() * (-log_var).exp()).mean(-1)
+        return self.bias - energy, energy + .5 * log_var.mean()
+
+
+class ScoredDetector(nn.Module):
+    def __init__(self, model, head):
+        super().__init__()
+        self.model = model
+        self.head = head
+
+    def forward(self, samples):
+        outputs = self.model(samples)
+        correction, _ = self.head(outputs['query_features'])
+        outputs['pred_objectness'] = outputs['pred_objectness'] + correction.clamp(-2., 2.)
+        return outputs
+
+
+def supervision(model, criterion, samples, targets):
+    outputs = model(samples)
+    teacher = model.forward_teacher(flip_samples(samples), purpose='discovery')
+    matched = criterion.matcher(outputs, targets)
+    native = mine_candidates(outputs, targets, matched, criterion.known_ids, teacher,
+                             criterion.top_k, criterion.saliency_threshold, criterion.consistency_threshold,
+                             saliency_top_points=criterion.saliency_top_points,
+                             saliency_match_count=criterion.saliency_match_count)
+    weights = native['weights'].masked_fill(~native['pseudo'], 0.)
+    promoted_weights, promoted_ids = weights.topk(2, dim=1)
+    pseudo = torch.zeros_like(weights).scatter_(1, promoted_ids, promoted_weights)
+    positive = torch.zeros_like(native['pseudo'])
+    for image, (queries, _) in enumerate(matched):
+        positive[image, queries] = True
+    background = native['background'] & ~positive & (pseudo == 0)
+    return outputs['query_features'], positive, pseudo, background
+
+
+def train_density(model, criterion, head, loader, device, fold):
+    optimizer = torch.optim.AdamW(head.parameters(), lr=.001, weight_decay=.0001)
+    totals = Counter(known=0, pseudo=0, background=0)
+    for step, (samples, targets) in enumerate(loader, 1):
+        targets = [{key: item[key].to(device) for key in ('boxes', 'labels')} for item in targets]
+        with torch.no_grad():
+            embedding, positive, pseudo, background = supervision(model, criterion, samples.to(device), targets)
+        correction, nll = head(embedding)
+        foreground = positive | (pseudo > 0)
+        weights = positive.to(embedding.dtype) + pseudo + background.to(embedding.dtype)
+        loss = balanced_bce(correction, foreground.float(), weights) + .1 * nll[positive].sum() / positive.sum().clamp_min(1)
+        if not loss.isfinite():
+            raise ValueError(f'Nonfinite density loss at {fold}/{step}')
+        optimizer.zero_grad(set_to_none=True)
+        loss.backward()
+        optimizer.step()
+        totals.update(known=int(positive.sum()), pseudo=int((pseudo > 0).sum()), background=int(background.sum()))
+        if step == 1 or step % 32 == 0 or step == len(loader):
+            print(f'Epoch: [0] [{step}/{len(loader)}] {fold} density loss={float(loss.detach()):.5f} {dict(totals)}',
+                  flush=True)
+    if not all(totals.values()):
+        raise ValueError(f'Insufficient trusted supervision on {fold}: {dict(totals)}')
+    return dict(totals)
+
+
+def run(args, seal, plan, commit, gpu):
+    manifest_path = verified(plan['manifest']).resolve()
+    manifest = checked(**plan['manifest'])
+    locked = checked(**plan['locked_parent'])
+    extension = Path(MSDA.__file__).resolve()
+    if ((seal['state'], seal['protocol'], seal['task'], seal['formal'], seal['model_forwards'],
+         seal['optimizer_updates']) != ('complete', 'm-owodb', 1, False, 0, 0)
+            or manifest['evaluation']['ap_mode'] != 'integral'
+            or locked['locked_inference_rule'] != 'native_representative_refill'
+            or extension.parent != Path.cwd() or file_sha256(extension) != plan['extension_sha256']):
+        raise ValueError('Wrong independent seal, scoring protocol or CUDA extension')
+    root = resolve_image_root(manifest_path, manifest)
+    device = torch.device('cuda:0')
+    result = dict(state='running', protocol='m-owodb', task=1, formal=False, proxy_only=True,
+                  commit=commit, gpu=gpu, seal_sha256=args.seal_sha256, gate=dict(
+                      known_ap50_loss_max_pp=.3, u_recall_gain_min_pp=3, a_ose_strictly_lower=True),
+                  author_test_evaluations=0, folds={})
+    for index, fold in enumerate(FOLDS):
+        config, prefix, backbone = checked_arm_state(plan, fold, 'control')
+        visible = plan['masks'][fold]
+        source_fit = checked(**plan['fit'][fold])
+        generator = torch.Generator().manual_seed(20261206 + index)
+        selected = torch.randperm(len(source_fit['images']), generator=generator)[:512].tolist()
+        source_ids = {source_fit['images'][i]['owod_source_id'] for i in selected}
+        folder = args.output / fold
+        fit_path = folder / 'fit.json'
+        write_json(fit_path, subset(source_fit, source_ids, set(visible)))
+        dataset, train = make_loader(root, fit_path, batch=2, workers=2)
+        panel = seal['panels'][fold]
+        annotation = verified(panel['annotation'])
+        payload = checked(**panel['annotation'])
+        checked_sources = {row['owod_source_id']: file_sha256(root / row['file_name']) for row in payload['images']}
+        if (len(dataset) != 512 or len(checked_sources) != 192 or checked_sources != panel['source_bytes']
+                or source_ids & checked_sources.keys()):
+            raise ValueError(f'Changed or overlapping fit and score panels for {fold}')
+        holdout, _ = make_loader(root, annotation, batch=1, workers=0)
+        config.device, config.coco_path, config.backbone_weights = 'cpu', str(root), str(backbone)
+        set_seed(config.seed)
+        model, criterion, processors = build(config)
+        model.load_state_dict(prefix['model'], strict=True)
+        model.to(device).eval().requires_grad_(False)
+        criterion.to(device)
+        post = processors['bbox']
+        if not model.known_ids == criterion.known_ids == post.known_ids == visible:
+            raise ValueError(f'Changed model class mask: {fold}')
+        head = QueryObjectness(config.hidden_dim).to(device)
+        counts = train_density(model, criterion, head, train, device, fold)
+        head_path = folder / 'density.pt'
+        atomic_torch_save(dict(model=head.state_dict(), seal=args.seal_sha256, fold=fold), head_path)
+        score_entry = dict(source_ids=list(checked_sources), mixed_images=panel['mixed_images'])
+        arms = {'control': model, 'density': ScoredDetector(model, head).eval()}
+        metrics = {}
+        for name, detector in arms.items():
+            scored = score_fold(name, detector, post, holdout, score_entry, visible, manifest['evaluation'],
+                                device, dict(gate=plan['refill_gate']), select_native_representative_refill,
+                                folder, test_split='sealed_m_task1_probabilistic_objectness')
+            metrics[name] = {key: scored['metrics']['candidate'][key] for key in METRICS}
+        delta = {key: metrics['density'][key] - metrics['control'][key] for key in METRICS}
+        passed = delta['known_ap50'] >= -.003 and delta['u_recall'] >= .03 and delta['a_ose'] < 0
+        report = dict(metrics=metrics, delta=delta, passed=passed, supervision=counts,
+                      head_sha256=file_sha256(head_path), fit_sha256=file_sha256(fit_path), optimizer_updates=len(train))
+        write_json(folder / 'endpoint.json', report)
+        result['folds'][fold] = report
+        write_json(args.output / 'progress.json', result)
+        del model, prefix, head, arms
+    result.update(state='complete', passed=all(fold['passed'] for fold in result['folds'].values()))
+    return result
+
+
+def main():
+    parser = ArgumentParser(description=__doc__)
+    parser.add_argument('--seal', type=Path, required=True)
+    parser.add_argument('--seal-sha256', required=True)
+    parser.add_argument('--output', type=Path, required=True)
+    args = parser.parse_args()
+    seal = checked(args.seal, args.seal_sha256)
+    plan = checked(**seal['plan'])
+    gpu = os.environ.get('CUDA_VISIBLE_DEVICES', '')
+    if (not gpu.startswith('GPU-') or ',' in gpu or torch.cuda.device_count() != 1
+            or torch.cuda.get_device_name(0) != 'NVIDIA GeForce RTX 3090'):
+        raise ValueError('Bind one admitted RTX 3090')
+    source = Path(__file__).resolve().parents[2]
+    commit = subprocess.check_output(['git', '-C', str(source), 'rev-parse', 'HEAD'], text=True).strip()
+    args.output.mkdir(parents=True, exist_ok=True)
+    with FileLock(str(args.output / 'run.lock'), timeout=0):
+        endpoint = args.output / 'comparison.json'
+        if endpoint.exists():
+            raise FileExistsError(endpoint)
+        result = run(args, seal, plan, commit, gpu)
+        write_json(endpoint, result)
+        print(f'Completed paired objectness checks: passed={result["passed"]}', flush=True)
+
+
+if __name__ == '__main__':
+    main()
