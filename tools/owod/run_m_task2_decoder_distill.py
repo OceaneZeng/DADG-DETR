@@ -35,6 +35,7 @@ ARMS = {
 }
 STRONG_DISTILL_CONTROL = 'decoder-bbox-strong-distill'
 QUALITY_ARM = 'decoder-bbox-increment-quality'
+ENCODER_FFN_ARM = 'decoder-bbox-increment-encoder-ffn'
 AP_METRICS = ('previous_ap50', 'current_ap50', 'known_ap50')
 
 
@@ -113,7 +114,7 @@ def prepare_arms(plan, folds, output, adaptations, cache):
     return arms
 
 
-def verify_quality_commands(control, candidate):
+def verify_matched_commands(control, candidate):
     for phase, original in control['commands'].items():
         updated = list(candidate['commands'][phase])
         for option in ('--output_dir', '--graph-localization'):
@@ -124,7 +125,7 @@ def verify_quality_commands(control, candidate):
         original_start = original.index('--owod-fit-diagnostic') + 1
         updated[start:start + 2] = original[original_start:original_start + 2]
         if updated != original:
-            raise ValueError(f'Proposal-quality comparison changed another {phase} argument')
+            raise ValueError(f'Matched localization comparison changed another {phase} argument')
 
 
 def measure(ref, dataset, loader, spec, previous, current, known, output):
@@ -153,8 +154,11 @@ def main():
     parser = ArgumentParser(description=__doc__)
     parser.add_argument('--output', type=Path, required=True)
     parser.add_argument('--preflight', action='store_true')
-    parser.add_argument('--quality-control', nargs=2, metavar=('COMPARISON', 'SHA256'),
-                        help='Train only the proposal-quality candidate against the archived strong-distill arm')
+    matched = parser.add_mutually_exclusive_group()
+    matched.add_argument('--quality-control', nargs=2, metavar=('COMPARISON', 'SHA256'),
+                         help='Train the proposal-quality candidate against the archived strong-distill arm')
+    matched.add_argument('--encoder-ffn-control', nargs=2, metavar=('COMPARISON', 'SHA256'),
+                         help='Train the encoder-FFN candidate against the archived strong-distill arm')
     cli = parser.parse_args()
     output = cli.output.resolve()
     source = Path(__file__).resolve().parents[2]
@@ -176,27 +180,29 @@ def main():
         validation = output / 'validation.json'
         pin(validation, data)
         validation_sha = file_sha256(validation)
-        quality_control = None
+        comparison = None
+        matched_control = cli.quality_control or cli.encoder_ffn_control
+        candidate = QUALITY_ARM if cli.quality_control else ENCODER_FFN_ARM
         adaptations, cache = ARMS, output / 'retrieval'
-        if cli.quality_control:
-            source_path, source_sha = cli.quality_control
-            quality_control = checked(source_path, source_sha)
-            if (quality_control['status'], quality_control['protocol'], quality_control['task'],
-                    quality_control['formal'], quality_control['author_test_evaluations'],
-                    quality_control['validation_sha256'], quality_control['parent']) != (
+        if matched_control:
+            source_path, source_sha = matched_control
+            comparison = checked(source_path, source_sha)
+            if (comparison['status'], comparison['protocol'], comparison['task'],
+                    comparison['formal'], comparison['author_test_evaluations'],
+                    comparison['validation_sha256'], comparison['parent']) != (
                     'complete', 'm-owodb', 2, False, 0, validation_sha, plan['parent']):
-                raise ValueError('The proposal-quality control differs in protocol, fit parent or sealed holdout')
-            control_arm = quality_control['arms'][STRONG_DISTILL_CONTROL]
+                raise ValueError('The matched control differs in protocol, fit parent or sealed holdout')
+            control_arm = comparison['arms'][STRONG_DISTILL_CONTROL]
             control_command = control_arm['commands']['increment']
             cache = Path(control_command[control_command.index('--instance-cache') + 1])
-            adaptations = {QUALITY_ARM: (QUALITY_ARM, control_arm['adaptation']['distill_class_coef'])}
+            adaptations = {candidate: (candidate, control_arm['adaptation']['distill_class_coef'])}
         arms = prepare_arms(plan, folds, output, adaptations, cache)
         identity = dict(formal=False, protocol='m-owodb', task=2, commit=commit, gpu=visible,
                         torch_version=str(torch.__version__), extension_sha256=EXTENSION_SHA,
                         validation_sha256=validation_sha, parent=plan['parent'], arms=arms,
                         author_test_evaluations=0, current_gain_min_pp=1, previous_loss_max_pp=1)
-        if quality_control is not None:
-            verify_quality_commands(control_arm, arms[QUALITY_ARM])
+        if comparison is not None:
+            verify_matched_commands(control_arm, arms[candidate])
             identity.update(control=dict(path=source_path, sha256=source_sha, arm=STRONG_DISTILL_CONTROL),
                             known_gain_min_pp=0)
         preflight = output / 'preflight.json'
@@ -225,15 +231,15 @@ def main():
                 ref = train_phase(phase, options, folder)
                 row[phase] = dict(endpoint=ref, heldout=measure(ref, dataset, loader, spec, previous, current, known, folder))
                 write_json(output / 'progress.json', report)
-        if quality_control is not None:
-            control = quality_control['rows'][STRONG_DISTILL_CONTROL]
-            metrics = report['rows'][QUALITY_ARM]['finetune']['heldout']['native']['metrics']
+        if comparison is not None:
+            control = comparison['rows'][STRONG_DISTILL_CONTROL]
+            metrics = report['rows'][candidate]['finetune']['heldout']['native']['metrics']
             baseline = control['finetune']['heldout']['native']['metrics']
             delta = {key: 100 * (metrics[key] - baseline[key]) for key in AP_METRICS}
             passed = delta['current_ap50'] >= 1 and delta['previous_ap50'] >= -1 and delta['known_ap50'] >= 0
             report.update(status='complete', control_endpoints=control, finetune_delta_vs_control_pp=delta, passed=passed)
             write_json(result, report)
-            print(f'Completed proposal-quality comparison: {delta}, passed={passed}', flush=True)
+            print(f'Completed {candidate} comparison: {delta}, passed={passed}', flush=True)
             return
         frozen = report['rows']['frozen']['finetune']['heldout']['native']['metrics']
         deltas = {}
