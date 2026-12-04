@@ -101,7 +101,8 @@ def configure_run(args):
             or (decoder_bbox_lr_mult != 1. and not opens_decoder)):
         raise ValueError('Decoder/bbox LR multiplier must be in (0, 1] and requires decoder-bbox when reduced')
     screening_branch = getattr(args, 'screen_branch_checkpoint', '') and getattr(args, 'screen_author_eval', False)
-    fit_branch = getattr(args, 'owod_fit_diagnostic', None) and localization == 'decoder-bbox'
+    fit_branch = getattr(args, 'owod_fit_diagnostic', None) and localization in (
+        'decoder-bbox', 'decoder-bbox-increment-quality')
     if opens_decoder and not (
             (screening_branch or fit_branch)
             and getattr(args, 'graph_routed_adapter', False) and args.owod_stage == 1):
@@ -255,7 +256,7 @@ def configure_run(args):
             if opens_decoder:
                 raise ValueError('Fit-only decoder/bbox adaptation requires a registered arm')
         elif (not args.graph_routed_adapter or not args.old_class_distillation
-              or adaptation['localization'] not in ('frozen', 'decoder-bbox')
+              or adaptation['localization'] not in ('frozen', 'decoder-bbox', 'decoder-bbox-increment-quality')
               or localization != adaptation['localization']
               or not math.isfinite(adaptation['distill_class_coef'])
               or adaptation['distill_class_coef'] <= 0
