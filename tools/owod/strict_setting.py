@@ -2,8 +2,30 @@
 from pathlib import Path
 import math
 
-from tools.owod.protocol import (file_sha256, resolve_image_root, stage_files,
+from tools.owod.protocol import (file_sha256, read_json, resolve_image_root, stage_files,
                                  RETIRED_MESSAGE)
+
+
+def fit_finetune_lr_source(args, plan):
+    source = plan.get('finetune_lr_branch')
+    if source is None:
+        return None
+    path = Path(source['plan'])
+    if args.owod_phase != 'finetune' or file_sha256(path) != source['plan_sha256']:
+        raise ValueError('Fit-only learning-rate branch requires the original finetune plan')
+    original = read_json(path)
+    # Only the balanced-finetune learning rate can differ from the archived arm.
+    baseline = dict(plan)
+    del baseline['finetune_lr_branch']
+    baseline['optimization'] = dict(baseline['optimization'])
+    finetune = baseline['optimization']['balanced_finetune']
+    original_lr = original['optimization']['balanced_finetune']['lr']
+    baseline['optimization']['balanced_finetune'] = dict(finetune, lr=original_lr)
+    if (baseline != original or not math.isfinite(finetune['lr']) or finetune['lr'] <= 0
+            or finetune['lr'] == original_lr
+            or not args.pretrained or file_sha256(Path(args.pretrained)) != source['checkpoint_sha256']):
+        raise ValueError('Fit-only learning-rate branch changed its shared data or increment checkpoint')
+    return source['plan_sha256'], original['optimization']['increment']['rounds'] - 1
 
 
 def configure_run(args):
@@ -241,6 +263,7 @@ def configure_run(args):
             raise ValueError('Fit-only decoder and old-class distillation settings differ from the registered arm')
         args.owod_fit_adaptation = adaptation
         args.owod_fit_diagnostic_sha256 = fit[1]
+        args.owod_fit_finetune_lr_source = fit_finetune_lr_source(args, plan)
         args.train_ann = str(fit_files['increment_train' if phase == 'increment' else 'train'])
         # main constructs a validation loader even when evaluation is disabled.
         args.val_ann = args.train_ann
@@ -315,7 +338,12 @@ def validate_checkpoint(args, checkpoint, resume=False):
     saved_fit = getattr(saved, 'owod_fit_diagnostic_sha256', None)
     from_registered_parent = (fit and not saved_fit and not resume and args.owod_stage == 1
                               and args.owod_phase == 'increment' and getattr(saved, 'owod_stage', None) == 0)
-    if fit != saved_fit and not from_registered_parent:
+    lr_source = getattr(args, 'owod_fit_finetune_lr_source', None)
+    from_fit_increment = (fit and lr_source and not resume and args.owod_stage == 1
+                          and args.owod_phase == 'finetune' and getattr(saved, 'owod_stage', None) == 1
+                          and getattr(saved, 'owod_phase', None) == 'increment'
+                          and (saved_fit, checkpoint.get('epoch')) == lr_source)
+    if fit != saved_fit and not (from_registered_parent or from_fit_increment):
         raise ValueError('Cannot mix fit-only diagnostic and official checkpoints or change diagnostic plans')
     registered_adaptation = from_registered_parent and getattr(args, 'owod_fit_adaptation', None)
     offset = getattr(args, 'discovery_pseudo_epoch_offset', 0)
