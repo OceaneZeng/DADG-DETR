@@ -78,8 +78,10 @@ def configure_run(args):
     if (not 0 < decoder_bbox_lr_mult <= 1
             or (decoder_bbox_lr_mult != 1. and not opens_decoder)):
         raise ValueError('Decoder/bbox LR multiplier must be in (0, 1] and requires decoder-bbox when reduced')
+    screening_branch = getattr(args, 'screen_branch_checkpoint', '') and getattr(args, 'screen_author_eval', False)
+    fit_branch = getattr(args, 'owod_fit_diagnostic', None) and localization == 'decoder-bbox'
     if opens_decoder and not (
-            getattr(args, 'screen_branch_checkpoint', '') and getattr(args, 'screen_author_eval', False)
+            (screening_branch or fit_branch)
             and getattr(args, 'graph_routed_adapter', False) and args.owod_stage == 1):
         raise ValueError('decoder-bbox requires a shared-parent Task 2 diagnostic')
     risk_mode = getattr(args, 'graph_risk_mode', 'learned')
@@ -226,6 +228,18 @@ def configure_run(args):
         if phase == 'increment' and (file_sha256(Path(args.pretrained)) != plan['parent']['fresh_formal_parent']['sha256']
                 or file_sha256(Path(args.graph_gnn_checkpoint)) != plan['parent']['parent_gnn']['sha256']):
             raise ValueError('Fit-only control requires the registered Task 1 checkpoint and GNN')
+        adaptation = plan.get('adaptation')
+        if adaptation is None:
+            if opens_decoder:
+                raise ValueError('Fit-only decoder/bbox adaptation requires a registered arm')
+        elif (not args.graph_routed_adapter or not args.old_class_distillation
+              or adaptation['localization'] not in ('frozen', 'decoder-bbox')
+              or localization != adaptation['localization']
+              or not math.isfinite(adaptation['distill_class_coef'])
+              or adaptation['distill_class_coef'] <= 0
+              or args.distill_class_coef != adaptation['distill_class_coef']):
+            raise ValueError('Fit-only decoder and old-class distillation settings differ from the registered arm')
+        args.owod_fit_adaptation = adaptation
         args.owod_fit_diagnostic_sha256 = fit[1]
         args.train_ann = str(fit_files['increment_train' if phase == 'increment' else 'train'])
         # main constructs a validation loader even when evaluation is disabled.
@@ -299,11 +313,11 @@ def validate_checkpoint(args, checkpoint, resume=False):
     saved = checkpoint.get('args')
     fit = getattr(args, 'owod_fit_diagnostic_sha256', None)
     saved_fit = getattr(saved, 'owod_fit_diagnostic_sha256', None)
-    if fit != saved_fit:
-        from_registered_parent = (fit and not saved_fit and not resume and args.owod_stage == 1
-                                  and args.owod_phase == 'increment' and getattr(saved, 'owod_stage', None) == 0)
-        if not from_registered_parent:
-            raise ValueError('Cannot mix fit-only diagnostic and official checkpoints or change diagnostic plans')
+    from_registered_parent = (fit and not saved_fit and not resume and args.owod_stage == 1
+                              and args.owod_phase == 'increment' and getattr(saved, 'owod_stage', None) == 0)
+    if fit != saved_fit and not from_registered_parent:
+        raise ValueError('Cannot mix fit-only diagnostic and official checkpoints or change diagnostic plans')
+    registered_adaptation = from_registered_parent and getattr(args, 'owod_fit_adaptation', None)
     offset = getattr(args, 'discovery_pseudo_epoch_offset', 0)
     saved_offset = getattr(saved, 'discovery_pseudo_epoch_offset', 0)
     if resume:
@@ -399,6 +413,8 @@ def validate_checkpoint(args, checkpoint, resume=False):
                       'discovery_transfer_threshold', 'discovery_warmup', 'discovery_top_k',
                       'discovery_saliency_threshold', 'discovery_consistency_threshold',
                       'distill_class_coef', 'distill_bbox_coef', 'distill_score_threshold', 'distill_max_queries'):
+            if field == 'distill_class_coef' and registered_adaptation:
+                continue
             if getattr(saved, field, None) != getattr(args, field, None):
                 raise ValueError(f'Discovery checkpoint cannot change {field}')
     if bool(getattr(saved, 'graph_routed_adapter', False)) != bool(getattr(args, 'graph_routed_adapter', False)):
@@ -409,7 +425,8 @@ def validate_checkpoint(args, checkpoint, resume=False):
                 raise ValueError(f'Graph adapter checkpoint cannot change {field}')
         if not branching and getattr(saved, 'graph_routing', 'hard') != getattr(args, 'graph_routing', 'hard'):
             raise ValueError('Graph adapter checkpoint cannot change graph_routing')
-        if not branching and getattr(saved, 'graph_localization', 'frozen') != getattr(args, 'graph_localization', 'frozen'):
+        if (not branching and not registered_adaptation
+                and getattr(saved, 'graph_localization', 'frozen') != getattr(args, 'graph_localization', 'frozen')):
             raise ValueError('Graph adapter checkpoint cannot change graph_localization')
         for field in ('graph_adapter_rank', 'graph_adapter_last_n', 'graph_risk_beta',
                       'graph_route_loss_coef', 'graph_sketch_max_images'):
