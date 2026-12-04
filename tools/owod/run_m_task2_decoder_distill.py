@@ -74,7 +74,12 @@ def holdout_annotations(plan, manifest, root):
         sources.update(fingerprints)
         hashes.update(fingerprints.values())
         images.extend(payload['images'])
-        annotations.extend(payload['annotations'])
+        panel_annotations = payload['annotations']
+        if len({row['id'] for row in panel_annotations}) != len(panel_annotations):
+            raise ValueError('Annotation IDs must be unique within each sealed panel')
+        # The serializer numbers each panel from one. COCO requires pooled IDs.
+        annotations.extend(dict(row, id=index) for index, row in
+                           enumerate(panel_annotations, start=len(annotations) + 1))
     known = set(manifest['stages'][1]['active_classes'])
     if (sources & set(manifest['evaluation']['image_source_ids'])
             or {row['category_id'] for row in annotations} != known
