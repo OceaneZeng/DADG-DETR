@@ -20,6 +20,7 @@ from tools.owod.protocol import file_sha256, resolve_image_root
 from tools.owod.replay_m_task1_iou_quality_refill import FOLDS, METRICS, checked_arm_state
 from tools.owod.replay_s_task1_mixed_locked_unknown import score_fold, select_native_representative_refill
 from tools.owod.screening_data import subset, write_json
+from util.box_ops import box_cxcywh_to_xyxy
 
 
 class QueryObjectness(nn.Module):
@@ -50,6 +51,44 @@ class ScoredDetector(nn.Module):
         return outputs
 
 
+class QuotaPreservingPostprocess(nn.Module):
+    def __init__(self, native, head):
+        super().__init__()
+        self.native = native
+        self.head = head
+
+    def candidate_scores(self, outputs):
+        native_scores, categories, _ = self.native.candidate_scores(outputs)
+        unknown_probability = self.head(outputs['query_features']).squeeze(-1).sigmoid()
+        known = (native_scores[..., :-1] * (2. * (1. - unknown_probability[..., None]))).clamp(max=1.)
+        unknown = (native_scores[..., -1] * (2. * unknown_probability)).clamp(max=1.)
+        return torch.cat((known, unknown[..., None]), dim=-1), categories, unknown
+
+    @torch.no_grad()
+    def forward(self, outputs, sizes, *, include_top_indices=False):
+        native = self.native(outputs, sizes)
+        probabilities, categories, unknown = self.candidate_scores(outputs)
+        n = categories.numel()
+        results = []
+        for i, (prediction, scores, uq) in enumerate(zip(native, probabilities, unknown, strict=True)):
+            quota = int((prediction['labels'] == 91).sum())
+            known = scores[:, :-1].flatten().topk(len(prediction['labels']) - quota).indices
+            known_positions = (known // (n - 1)) * n + known % (n - 1)
+            unknown_positions = uq.topk(quota).indices * n + n - 1
+            positions = torch.cat((known_positions, unknown_positions))
+            flat = scores.flatten()
+            positions = positions[flat[positions].argsort(descending=True, stable=True)]
+            queries = positions // n
+            h, w = sizes[i].unbind()
+            boxes = box_cxcywh_to_xyxy(outputs['pred_boxes'][i, queries]) * torch.stack((w, h, w, h))
+            result = dict(boxes=boxes, labels=categories[positions % n], scores=flat[positions],
+                          unknown_scores=uq[queries], unknown_mask=uq[queries] >= self.native.unknown_threshold)
+            if include_top_indices:
+                result['top_indices'] = positions
+            results.append(result)
+        return results
+
+
 def supervision(model, criterion, samples, targets):
     outputs = model(samples)
     teacher = model.forward_teacher(flip_samples(samples), purpose='discovery')
@@ -68,25 +107,30 @@ def supervision(model, criterion, samples, targets):
     return outputs['query_features'], positive, pseudo, background
 
 
-def train_density(model, criterion, head, loader, device, fold):
+def train_head(model, criterion, head, loader, device, fold, preserve_quota):
     optimizer = torch.optim.AdamW(head.parameters(), lr=.001, weight_decay=.0001)
     totals = Counter(known=0, pseudo=0, background=0)
     for step, (samples, targets) in enumerate(loader, 1):
         targets = [{key: item[key].to(device) for key in ('boxes', 'labels')} for item in targets]
         with torch.no_grad():
             embedding, positive, pseudo, background = supervision(model, criterion, samples.to(device), targets)
-        correction, nll = head(embedding)
-        foreground = positive | (pseudo > 0)
-        weights = positive.to(embedding.dtype) + pseudo + background.to(embedding.dtype)
-        loss = balanced_bce(correction, foreground.float(), weights) + .1 * nll[positive].sum() / positive.sum().clamp_min(1)
+        if preserve_quota:
+            weights = positive.to(embedding.dtype) + pseudo
+            loss = balanced_bce(head(embedding).squeeze(-1), (pseudo > 0).float(), weights)
+        else:
+            correction, nll = head(embedding)
+            foreground = positive | (pseudo > 0)
+            weights = positive.to(embedding.dtype) + pseudo + background.to(embedding.dtype)
+            loss = balanced_bce(correction, foreground.float(), weights)
+            loss = loss + .1 * nll[positive].sum() / positive.sum().clamp_min(1)
         if not loss.isfinite():
-            raise ValueError(f'Nonfinite density loss at {fold}/{step}')
+            raise ValueError(f'Nonfinite query-head loss at {fold}/{step}')
         optimizer.zero_grad(set_to_none=True)
         loss.backward()
         optimizer.step()
         totals.update(known=int(positive.sum()), pseudo=int((pseudo > 0).sum()), background=int(background.sum()))
         if step == 1 or step % 32 == 0 or step == len(loader):
-            print(f'Epoch: [0] [{step}/{len(loader)}] {fold} density loss={float(loss.detach()):.5f} {dict(totals)}',
+            print(f'Epoch: [0] [{step}/{len(loader)}] {fold} query-head loss={float(loss.detach()):.5f} {dict(totals)}',
                   flush=True)
     if not all(totals.values()):
         raise ValueError(f'Insufficient trusted supervision on {fold}: {dict(totals)}')
@@ -106,8 +150,9 @@ def run(args, seal, plan, commit, gpu):
         raise ValueError('Wrong independent seal, scoring protocol or CUDA extension')
     root = resolve_image_root(manifest_path, manifest)
     device = torch.device('cuda:0')
+    variant = 'quota' if args.preserve_quota else 'density'
     result = dict(state='running', protocol='m-owodb', task=1, formal=False, proxy_only=True,
-                  commit=commit, gpu=gpu, seal_sha256=args.seal_sha256, gate=dict(
+                  commit=commit, gpu=gpu, seal_sha256=args.seal_sha256, variant=variant, gate=dict(
                       known_ap50_loss_max_pp=.3, u_recall_gain_min_pp=3, a_ose_strictly_lower=True),
                   author_test_evaluations=0, folds={})
     for index, fold in enumerate(FOLDS):
@@ -138,22 +183,38 @@ def run(args, seal, plan, commit, gpu):
         post = processors['bbox']
         if not model.known_ids == criterion.known_ids == post.known_ids == visible:
             raise ValueError(f'Changed model class mask: {fold}')
-        head = QueryObjectness(config.hidden_dim).to(device)
-        counts = train_density(model, criterion, head, train, device, fold)
-        head_path = folder / 'density.pt'
+        if args.preserve_quota:
+            head = nn.Linear(config.hidden_dim, 1)
+            nn.init.zeros_(head.weight)
+            nn.init.zeros_(head.bias)
+        else:
+            head = QueryObjectness(config.hidden_dim)
+        head.to(device)
+        counts = train_head(model, criterion, head, train, device, fold, args.preserve_quota)
+        head_path = folder / f'{variant}.pt'
         atomic_torch_save(dict(model=head.state_dict(), seal=args.seal_sha256, fold=fold), head_path)
         score_entry = dict(source_ids=list(checked_sources), mixed_images=panel['mixed_images'])
-        arms = {'control': model, 'density': ScoredDetector(model, head).eval()}
+        arms = (dict(control=(model, post), quota=(model, QuotaPreservingPostprocess(post, head).eval()))
+                if args.preserve_quota else dict(control=(model, post), density=(ScoredDetector(model, head).eval(), post)))
         metrics = {}
-        for name, detector in arms.items():
-            scored = score_fold(name, detector, post, holdout, score_entry, visible, manifest['evaluation'],
+        for name, (detector, postprocessor) in arms.items():
+            scored = score_fold(name, detector, postprocessor, holdout, score_entry, visible, manifest['evaluation'],
                                 device, dict(gate=plan['refill_gate']), select_native_representative_refill,
-                                folder, test_split='sealed_m_task1_probabilistic_objectness')
+                                folder, test_split=f'sealed_m_task1_{variant}')
             metrics[name] = {key: scored['metrics']['candidate'][key] for key in METRICS}
-        delta = {key: metrics['density'][key] - metrics['control'][key] for key in METRICS}
+        if args.preserve_quota:
+            counts_by_image = {}
+            for name in arms:
+                scored_path = folder / f'{name}-predictions.pt'
+                saved = torch.load(scored_path, map_location='cpu', weights_only=True)['candidate']
+                counts_by_image[name] = {image: int((row['labels'] == 91).sum()) for image, row in saved.items()}
+            if counts_by_image['control'] != counts_by_image[variant]:
+                raise ValueError(f'Native unknown count changed in {fold}')
+        delta = {key: metrics[variant][key] - metrics['control'][key] for key in METRICS}
         passed = delta['known_ap50'] >= -.003 and delta['u_recall'] >= .03 and delta['a_ose'] < 0
         report = dict(metrics=metrics, delta=delta, passed=passed, supervision=counts,
-                      head_sha256=file_sha256(head_path), fit_sha256=file_sha256(fit_path), optimizer_updates=len(train))
+                      head_sha256=file_sha256(head_path), fit_sha256=file_sha256(fit_path), optimizer_updates=len(train),
+                      exact_native_unknown_count_per_image=args.preserve_quota)
         write_json(folder / 'endpoint.json', report)
         result['folds'][fold] = report
         write_json(args.output / 'progress.json', result)
@@ -167,6 +228,7 @@ def main():
     parser.add_argument('--seal', type=Path, required=True)
     parser.add_argument('--seal-sha256', required=True)
     parser.add_argument('--output', type=Path, required=True)
+    parser.add_argument('--preserve-quota', action='store_true')
     args = parser.parse_args()
     seal = checked(args.seal, args.seal_sha256)
     plan = checked(**seal['plan'])
