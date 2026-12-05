@@ -29,7 +29,8 @@ def phase_arguments(plan, plan_path, plan_sha, output):
         command = command[next(index for index, value in enumerate(command) if Path(value).name == 'main.py') + 1:]
         duration = plan['optimization'][role]
         rounds = str(duration['rounds'])
-        values = {'--output_dir': str(output / phase), '--epochs': rounds, '--lr_drop': rounds,
+        values = {'--output_dir': str(output / phase), '--epochs': rounds,
+                  '--lr_drop': str(duration.get('lr_drop', duration['rounds'])),
                   '--eval_interval': rounds, '--pretrained': str(Path(parent).resolve()),
                   '--lr': str(duration['lr']), '--lr_backbone': str(duration['backbone_lr'])}
         for option, value in values.items():

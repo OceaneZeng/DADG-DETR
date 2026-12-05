@@ -244,7 +244,8 @@ def configure_run(args):
         optimization = plan['optimization']
         duration = optimization['increment' if phase == 'increment' else 'balanced_finetune']
         expected = (optimization['seed'], optimization['batch_per_gpu'], duration['rounds'],
-                    duration['rounds'], duration['lr'], duration['backbone_lr'], optimization['weight_decay'])
+                    duration.get('lr_drop', duration['rounds']), duration['lr'],
+                    duration['backbone_lr'], optimization['weight_decay'])
         if (args.seed, args.batch_size, args.epochs, args.lr_drop, args.lr, args.lr_backbone, args.weight_decay) != expected:
             raise ValueError('Fit-only control optimizer schedule differs from the plan')
         if phase == 'increment' and (file_sha256(Path(args.pretrained)) != plan['parent']['fresh_formal_parent']['sha256']

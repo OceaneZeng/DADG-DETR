@@ -34,6 +34,9 @@ ARMS = {
     'decoder-bbox-strong-distill': ('decoder-bbox', 4.0),
 }
 STRONG_DISTILL_CONTROL = 'decoder-bbox-strong-distill'
+PAIRED_CANDIDATE = 'decoder-bbox-strong-distill-low-finetune-lr'
+PAIRED_ARMS = {'frozen': ARMS['frozen'], PAIRED_CANDIDATE: ARMS[STRONG_DISTILL_CONTROL]}
+PAIRED_VALIDATION_SHA = '5e54e27d20cb831dd54e72e2f74e9ae63ab28287c12e31b19edbc5264ac9296d'
 QUALITY_ARM = 'decoder-bbox-increment-quality'
 ENCODER_FFN_ARM = 'decoder-bbox-increment-encoder-ffn'
 AP_METRICS = ('previous_ap50', 'current_ap50', 'known_ap50')
@@ -92,18 +95,28 @@ def holdout_annotations(plan, manifest, root):
     return folds, dict(images=images, annotations=annotations, categories=categories)
 
 
-def prepare_arms(plan, folds, output, adaptations, cache):
-    optimization = plan['optimization']
+def prepare_arms(plan, folds, output, adaptations, cache, *, paired=False):
+    optimization = dict(plan['optimization'])
     optimization['total_updates'] = 0
-    for phase, rounds in (('increment', 3), ('balanced_finetune', 1)):
-        duration = optimization[phase]
+    schedule = (('increment', 10, 8), ('balanced_finetune', 4, 3)) if paired else (
+        ('increment', 3, None), ('balanced_finetune', 1, None))
+    for phase, rounds, lr_drop in schedule:
+        duration = dict(optimization[phase])
         duration.update(rounds=rounds, updates=rounds * duration['updates_per_round'])
+        if lr_drop is not None:
+            duration['lr_drop'] = lr_drop
+        optimization[phase] = duration
         optimization['total_updates'] += duration['updates']
     arms = {}
     for name, (localization, coef) in adaptations.items():
         folder = output / name
         plan_path = folder / 'plan.json'
-        arm_plan = dict(plan, scoring_folds=folds, adaptation=dict(localization=localization, distill_class_coef=coef))
+        arm_optimization = optimization
+        if name == PAIRED_CANDIDATE:
+            finetune = dict(optimization['balanced_finetune'], lr=1.5e-5)
+            arm_optimization = dict(optimization, balanced_finetune=finetune)
+        arm_plan = dict(plan, optimization=arm_optimization, scoring_folds=folds,
+                        adaptation=dict(localization=localization, distill_class_coef=coef))
         pin(plan_path, arm_plan)
         digest = file_sha256(plan_path)
         commands = phase_arguments(arm_plan, plan_path, digest, folder)
@@ -114,10 +127,15 @@ def prepare_arms(plan, folds, output, adaptations, cache):
     return arms
 
 
-def verify_matched_commands(control, candidate):
+def verify_matched_commands(control, candidate, *, paired=False):
     for phase, original in control['commands'].items():
         updated = list(candidate['commands'][phase])
-        for option in ('--output_dir', '--graph-localization'):
+        allowed = ['--output_dir', '--graph-localization']
+        if paired:
+            allowed.append('--distill-class-coef')
+            if phase == 'finetune':
+                allowed.append('--lr')
+        for option in allowed:
             updated[updated.index(option) + 1] = original[original.index(option) + 1]
         if phase == 'finetune':
             updated[updated.index('--pretrained') + 1] = original[original.index('--pretrained') + 1]
@@ -159,6 +177,8 @@ def main():
                          help='Train the proposal-quality candidate against the archived strong-distill arm')
     matched.add_argument('--encoder-ffn-control', nargs=2, metavar=('COMPARISON', 'SHA256'),
                          help='Train the encoder-FFN candidate against the archived strong-distill arm')
+    matched.add_argument('--paired-10-plus-4', action='store_true',
+                         help='Run the frozen and strong-distillation pair with the registered 10+4 schedule')
     cli = parser.parse_args()
     output = cli.output.resolve()
     source = Path(__file__).resolve().parents[2]
@@ -180,10 +200,12 @@ def main():
         validation = output / 'validation.json'
         pin(validation, data)
         validation_sha = file_sha256(validation)
+        if cli.paired_10_plus_4 and validation_sha != PAIRED_VALIDATION_SHA:
+            raise ValueError('The 10+4 comparison requires the sealed 384-image validation set')
         comparison = None
         matched_control = cli.quality_control or cli.encoder_ffn_control
         candidate = QUALITY_ARM if cli.quality_control else ENCODER_FFN_ARM
-        adaptations, cache = ARMS, output / 'retrieval'
+        adaptations, cache = PAIRED_ARMS if cli.paired_10_plus_4 else ARMS, output / 'retrieval'
         if matched_control:
             source_path, source_sha = matched_control
             comparison = checked(source_path, source_sha)
@@ -196,7 +218,7 @@ def main():
             control_command = control_arm['commands']['increment']
             cache = Path(control_command[control_command.index('--instance-cache') + 1])
             adaptations = {candidate: (candidate, control_arm['adaptation']['distill_class_coef'])}
-        arms = prepare_arms(plan, folds, output, adaptations, cache)
+        arms = prepare_arms(plan, folds, output, adaptations, cache, paired=cli.paired_10_plus_4)
         identity = dict(formal=False, protocol='m-owodb', task=2, commit=commit, gpu=visible,
                         torch_version=str(torch.__version__), extension_sha256=EXTENSION_SHA,
                         validation_sha256=validation_sha, parent=plan['parent'], arms=arms,
@@ -205,6 +227,9 @@ def main():
             verify_matched_commands(control_arm, arms[candidate])
             identity.update(control=dict(path=source_path, sha256=source_sha, arm=STRONG_DISTILL_CONTROL),
                             known_gain_min_pp=0)
+        if cli.paired_10_plus_4:
+            verify_matched_commands(arms['frozen'], arms[PAIRED_CANDIDATE], paired=True)
+            identity['comparison_mode'] = 'paired-10-plus-4'
         preflight = output / 'preflight.json'
         if cli.preflight:
             for arm in arms.values():
@@ -231,6 +256,20 @@ def main():
                 ref = train_phase(phase, options, folder)
                 row[phase] = dict(endpoint=ref, heldout=measure(ref, dataset, loader, spec, previous, current, known, folder))
                 write_json(output / 'progress.json', report)
+        if cli.paired_10_plus_4:
+            deltas = {}
+            for phase in ('increment', 'finetune'):
+                control = report['rows']['frozen'][phase]['heldout']['native']['metrics']
+                candidate_metrics = report['rows'][PAIRED_CANDIDATE][phase]['heldout']['native']['metrics']
+                deltas[phase] = {key: 100 * (candidate_metrics[key] - control[key]) for key in AP_METRICS}
+            final = deltas['finetune']
+            report.update(status='complete', candidate_minus_frozen_pp=deltas,
+                          current_gain_change_after_finetune_pp=final['current_ap50'] - deltas['increment']['current_ap50'],
+                          finetune_current_above_frozen=final['current_ap50'] > 0,
+                          finetune_previous_below_frozen=final['previous_ap50'] < 0)
+            write_json(result, report)
+            print(f'Completed the 10+4 comparison: {deltas}. Report: {result}', flush=True)
+            return
         if comparison is not None:
             control = comparison['rows'][STRONG_DISTILL_CONTROL]
             metrics = report['rows'][candidate]['finetune']['heldout']['native']['metrics']
