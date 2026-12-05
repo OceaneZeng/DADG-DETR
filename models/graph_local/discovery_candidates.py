@@ -138,13 +138,14 @@ def select_with_original_count(boxes, eligible, scores, original, *, duplicate_q
 @torch.no_grad()
 def mine_candidates(outputs, targets, indices, known_ids, teacher=None, top_k=5,
                     saliency_threshold=.65, consistency_threshold=.5, *, gate_trace=None,
-                    saliency_top_points=None, saliency_match_count=False):
+                    saliency_top_points=None, saliency_match_count=False, mark_ambiguous_negatives=False):
     saliency = saliency_in_boxes(outputs['attention_feature'], outputs['pred_boxes'],
                                 outputs['image_sizes'], outputs['padded_size'])
     known = outputs['pred_logits'][..., known_ids].sigmoid().amax(-1)
     semantic = semantic_weights(outputs, targets, indices, known_ids)
     pseudo = torch.zeros_like(known, dtype=torch.bool)
     background = torch.zeros_like(pseudo)
+    ambiguous = torch.zeros_like(pseudo) if mark_ambiguous_negatives else None
     weights = torch.zeros_like(known)
     maps, consistency, teacher_boxes = (None, torch.zeros_like(known), None)
     teacher_saliency = None
@@ -172,6 +173,8 @@ def mine_candidates(outputs, targets, indices, known_ids, teacher=None, top_k=5,
                               box_cxcywh_to_xyxy(targets[batch]['boxes']))[0]
             exclude |= overlap.amax(-1) > .3
         eligible = valid & ~exclude
+        if ambiguous is not None:
+            ambiguous[batch] = eligible & (saliency[batch] >= .15) & (saliency[batch] < saliency_threshold)
         salient = gate_saliency[batch] >= saliency_threshold
         consistent = consistency[batch] >= consistency_threshold
         confident = eligible & salient & consistent
@@ -207,6 +210,9 @@ def mine_candidates(outputs, targets, indices, known_ids, teacher=None, top_k=5,
         if teacher is not None:
             background[batch] &= maps[batch] >= 0
             background[batch] &= teacher_saliency[batch, maps[batch].clamp_min(0)] < .15
-    return {'pseudo': pseudo, 'background': background, 'weights': weights,
-            'matches': maps, 'teacher_boxes': teacher_boxes, 'consistency': consistency,
-            'saliency': saliency, 'semantic_weights': semantic}
+    result = {'pseudo': pseudo, 'background': background, 'weights': weights,
+              'matches': maps, 'teacher_boxes': teacher_boxes, 'consistency': consistency,
+              'saliency': saliency, 'semantic_weights': semantic}
+    if ambiguous is not None:
+        result['ambiguous_negatives'] = ambiguous
+    return result

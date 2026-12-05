@@ -69,6 +69,16 @@ def duplicate_known_queries(outputs, targets, foreground, known_ids):
     return torch.stack(overlaps) & ~foreground, known_logits
 
 
+@torch.no_grad()
+def duplicate_novelty_queries(boxes, targets, foreground, threshold):
+    boxes = box_ops.box_cxcywh_to_xyxy(boxes.float())
+    overlaps = []
+    for queries, target in zip(boxes, targets, strict=True):
+        released = box_ops.box_cxcywh_to_xyxy(target['boxes'].float())
+        overlaps.append((box_ops.box_iou(queries, released)[0] > threshold).any(dim=-1))
+    return torch.stack(overlaps) & ~foreground
+
+
 class DiscoveryFFN(nn.Module):
     def __init__(self, dim, rank, capacity):
         super().__init__()
@@ -101,7 +111,8 @@ class DiscoveryDetector(nn.Module):
         self.transfer_threshold = args.discovery_transfer_threshold
         self.min_support = args.discovery_min_support
         self.feature_grad_scale = getattr(args, 'discovery_feature_grad_scale', 1.)
-        self.duplicate_known_rank = getattr(args, 'discovery_duplicate_rank_coef', 0.) > 0
+        self.isolated_novelty = (getattr(args, 'discovery_duplicate_rank_coef', 0.) > 0
+                                 or getattr(args, 'discovery_duplicate_novelty_iou', None) is not None)
         if not math.isfinite(self.feature_grad_scale) or not 0 <= self.feature_grad_scale <= 1:
             raise ValueError('discovery_feature_grad_scale must be finite and in [0, 1]')
         self.instance_mode = getattr(args, 'instance_mode', 'legacy')
@@ -147,7 +158,7 @@ class DiscoveryDetector(nn.Module):
             outputs['instance_logits'] = self.instance_classes(z)
         outputs.update(self.affinity_graph(
             scale_gradient(features, self.feature_grad_scale), self.memory,
-            head_only_novelty=self.duplicate_known_rank and self.training))
+            head_only_novelty=self.isolated_novelty and self.training))
         routes, route_inputs = self._discovery_routes()
         if teacher_purpose is None:
             outputs['discovery_routes'] = routes
@@ -318,6 +329,12 @@ class DiscoveryCriterion(nn.Module):
         self.feature_grad_scale = getattr(args, 'discovery_feature_grad_scale', 1.)
         self.scoring = getattr(args, 'discovery_scoring', 'hierarchical')
         self.background_negative = getattr(args, 'discovery_background_negative', False)
+        self.ambiguous_objectness_weight = getattr(args, 'discovery_ambiguous_objectness_weight', 1.)
+        self.duplicate_novelty_iou = getattr(args, 'discovery_duplicate_novelty_iou', None)
+        if not 0 < self.ambiguous_objectness_weight <= 1:
+            raise ValueError('Ambiguous objectness weight must be in (0, 1]')
+        if self.duplicate_novelty_iou is not None and not 0 < self.duplicate_novelty_iou < 1:
+            raise ValueError('Duplicate novelty IoU must be in (0, 1)')
         if not math.isfinite(self.known_rank_coef) or self.known_rank_coef < 0:
             raise ValueError('discovery_known_rank_coef must be finite and nonnegative')
         if not math.isfinite(self.feature_grad_scale) or not 0 <= self.feature_grad_scale <= 1:
@@ -395,11 +412,13 @@ class DiscoveryCriterion(nn.Module):
         targets = released
         indices = self.matcher(outputs, targets)
         teacher = outputs.get('discovery_teacher') if self.training and self.epoch >= self.warmup else None
+        relax_ambiguous = teacher is not None and self.ambiguous_objectness_weight < 1
         with scope('candidates'):
             candidates = mine_candidates(outputs, targets, indices, self.known_ids, teacher,
                                          self.top_k, self.saliency_threshold, self.consistency_threshold,
                                          saliency_top_points=self.saliency_top_points,
-                                         saliency_match_count=self.saliency_match_count)
+                                         saliency_match_count=self.saliency_match_count,
+                                         mark_ambiguous_negatives=relax_ambiguous)
         pseudo, background, confidence = (candidates[k] for k in ('pseudo', 'background', 'weights'))
         positive = torch.zeros_like(pseudo)
         semantic = torch.full_like(pseudo, -1, dtype=torch.long)
@@ -418,6 +437,20 @@ class DiscoveryCriterion(nn.Module):
                         if self.training else 1.)
         contribution_scale = (torch.where(pseudo, confidence.new_tensor(pseudo_scale), 1.)
                               if self.pseudo_ramp_epochs else None)
+        objectness_scale = contribution_scale
+        if relax_ambiguous:
+            ambiguous = candidates['ambiguous_negatives'] & ~foreground
+            # Keep BCE normalization fixed so the multiplier reduces the negative gradient.
+            negative_scale = torch.where(ambiguous, confidence.new_tensor(self.ambiguous_objectness_weight), 1.)
+            objectness_scale = negative_scale if contribution_scale is None else contribution_scale * negative_scale
+
+        novelty = outputs['pred_novelty']
+        suppress_duplicates = self.training and self.epoch >= self.warmup and self.duplicate_novelty_iou is not None
+        if suppress_duplicates:
+            duplicates = duplicate_novelty_queries(outputs['pred_boxes'], targets, foreground, self.duplicate_novelty_iou)
+            novelty_weights = novelty_weights.masked_fill(duplicates, 1.)
+            # Unselected duplicates have zero targets and update only the novelty head.
+            novelty = torch.where(duplicates, outputs['head_only_novelty'], novelty)
         # Known-class membership and foreground existence are different targets.
         # Keep standard one-to-one DETR supervision over ALL queries for released
         # classes. An unmatched query is a negative for those classes, not a
@@ -433,14 +466,18 @@ class DiscoveryCriterion(nn.Module):
             layer.pop('query_label_weights', None)
             prepared['aux_outputs'].append(layer)
         losses = self.base(prepared, targets)
+        if relax_ambiguous:
+            losses['discovery_ambiguous_objectness_fraction'] = ambiguous.float().mean()
+        if suppress_duplicates:
+            losses['discovery_duplicate_novelty_fraction'] = duplicates.float().mean()
         if self.objectness_loss == 'focal':
             losses['loss_objectness'] = proposal_focal_loss(
-                outputs['pred_objectness'], foreground, proposal_weights, contribution_scale,
+                outputs['pred_objectness'], foreground, proposal_weights, objectness_scale,
                 alpha=self.base.focal_alpha)
         else:
             losses['loss_objectness'] = balanced_bce(outputs['pred_objectness'], foreground.float(),
-                                                    proposal_weights, contribution_scale)
-        losses['loss_unknown'] = balanced_bce(outputs['pred_novelty'], pseudo.float(),
+                                                    proposal_weights, objectness_scale)
+        losses['loss_unknown'] = balanced_bce(novelty, pseudo.float(),
                                              novelty_weights, contribution_scale,
                                              normalization=self.pseudo_normalization)
         if self.duplicate_rank_coef:
