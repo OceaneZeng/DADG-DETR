@@ -7,9 +7,21 @@ source=$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")/../.." && pwd)
 out=$(dirname -- "$source")
 run=m-task2-g1-2b-masked-distill-20261207
 window=m-t2-g1-2b
+mode=${2:-}
+case "$mode" in
+    attribution) run=m-task2-g1-2c-attribution-20261207; window=m-t2-g1-2c ;;
+    finetune) run=m-task2-g1-2d-current-preservation-20261207; window=m-t2-g1-2d ;;
+    '') ;;
+    *) exit 2 ;;
+esac
 ref=refs/owod/diagnostics/$run
 python=/home/top/disks/new-hdd/conda_envs/tree-detr/bin/python
 entry="$source/tools/owod/run_m_task2_masked_distill.py"
+options=()
+if [[ -n "$mode" ]]; then
+    entry="$source/tools/owod/run_m_task2_current_preservation.py"
+    options+=("$mode")
+fi
 commit=$(git -C "$source" rev-parse HEAD)
 test "$out" = "$repo/output/dual-protocol-reactivation-20261201/$run"
 test "$(git rev-parse "$ref")" = "$commit"
@@ -18,7 +30,7 @@ export PYTHONPATH="$source:$repo" CUDA_DEVICE_ORDER=PCI_BUS_ID OMP_NUM_THREADS=2
 
 if [[ ${1:-} = --preflight ]]; then
     export CUDA_VISIBLE_DEVICES=''
-    exec "$python" -B -u "$entry" --output "$out" --preflight
+    exec "$python" -B -u "$entry" "${options[@]}" --output "$out" --preflight
 fi
 
 gpu=${1:?Specify a verified idle RTX 3090 UUID or --preflight}
@@ -36,6 +48,7 @@ if tmux list-windows -t '=zhy' -F '#{window_name}' | grep -Fxq "$window"; then e
 job=$(cat <<'BASH'
 set -euo pipefail
 repo=$1 out=$2 source=$3 gpu=$4 commit=$5 python=$6 entry=$7
+shift 7
 cd "$repo"
 exec >>"$out/console.log" 2>&1
 exec 8>"$out/heartbeat.lock"
@@ -89,8 +102,8 @@ torch.cuda.synchronize()
 assert value.grad is not None and torch.isfinite(value.grad).all()
 print('CUDA and MSDA forward/backward passed')
 PY
-"$python" -B -u "$entry" --output "$out"
+"$python" -B -u "$entry" "$@" --output "$out"
 BASH
 )
 tmux new-window -d -P -F '#{pane_id} #{pane_pid}' -t '=zhy' -n "$window" /bin/bash -lc "$job" _ \
-    "$repo" "$out" "$source" "$gpu" "$commit" "$python" "$entry"
+    "$repo" "$out" "$source" "$gpu" "$commit" "$python" "$entry" "${options[@]}"
