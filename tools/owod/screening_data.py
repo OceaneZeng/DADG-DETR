@@ -193,6 +193,10 @@ def m_task2_fit_files(manifest, official, plan_path, plan_sha256):
     }
     if len(heldout) != 384 or heldout & set(manifest['evaluation']['image_source_ids']):
         raise ValueError('Invalid independent scoring identities')
+    mask = plan.get('training_class_mask')
+    previous, current = (stage['classes'] for stage in manifest['stages'][:2])
+    if mask is not None and mask != {'visible_current': current[::2], 'hidden_current': current[1::2]}:
+        raise ValueError('The diagnostic mask must follow the registered M Task 2 class order')
     files = {}
     for key, role in (('increment_train', 'increment'), ('train', 'balanced_finetune')):
         record = plan['fit_inputs'][role]
@@ -203,7 +207,17 @@ def m_task2_fit_files(manifest, official, plan_path, plan_sha256):
         sources = source_ids(data)
         if len(sources) != len(data['images']) or len(sources) != record['images'] or sources & heldout:
             raise ValueError(f'Fit-only image budget or scoring isolation failed: {role}')
-        if key == 'train':
+        if mask is not None:
+            allowed = mask['visible_current'] if key == 'increment_train' else previous + mask['visible_current']
+            expected = subset(original, sources, allowed)
+            expected['categories'] = [row for row in expected['categories'] if row['id'] in allowed]
+            if (key == 'train' and sources != source_ids(original)
+                    or {row['category_id'] for row in data['annotations']} != set(allowed)
+                    or any(sorted(data[field], key=lambda row: row['id']) !=
+                           sorted(expected[field], key=lambda row: row['id'])
+                           for field in ('images', 'annotations', 'categories'))):
+                raise ValueError(f'Training-time class mask changed author records or class coverage: {role}')
+        elif key == 'train':
             if data != original:
                 raise ValueError('Fit-only control must retain the complete balanced memory')
         else:

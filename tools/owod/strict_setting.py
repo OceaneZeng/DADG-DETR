@@ -272,17 +272,27 @@ def configure_run(args):
                 or file_sha256(Path(args.graph_gnn_checkpoint)) != plan['parent']['parent_gnn']['sha256']):
             raise ValueError('Fit-only control requires the registered Task 1 checkpoint and GNN')
         adaptation = plan.get('adaptation')
+        mask = plan.get('training_class_mask')
+        coefficient = adaptation['distill_class_coef'] if adaptation else None
+        if mask is not None:
+            args.owod_current_class_ids = mask['visible_current']
+            args.owod_known_class_ids = previous + mask['visible_current']
+            args.discovery_duplicate_novelty_iou = adaptation['duplicate_novelty_iou']
+            if args.discovery_duplicate_novelty_iou not in (None, .5):
+                raise ValueError('Invalid registered duplicate novelty IoU')
+            if phase == 'finetune':
+                coefficient = adaptation['finetune_distill_class_coef']
         if adaptation is None:
             if opens_decoder:
                 raise ValueError('Fit-only decoder/bbox adaptation requires a registered arm')
         elif (not args.graph_routed_adapter or not args.old_class_distillation
               or (adaptation['localization'] != 'frozen' and not opens_decoder)
               or localization != adaptation['localization']
-              or not math.isfinite(adaptation['distill_class_coef'])
-              or adaptation['distill_class_coef'] <= 0
-              or args.distill_class_coef != adaptation['distill_class_coef']):
+              or not math.isfinite(coefficient) or coefficient <= 0
+              or args.distill_class_coef != coefficient):
             raise ValueError('Fit-only decoder and old-class distillation settings differ from the registered arm')
         args.owod_fit_adaptation = adaptation
+        args.owod_fit_training_class_mask = mask
         args.owod_fit_diagnostic_sha256 = fit[1]
         args.owod_fit_finetune_lr_source = fit_finetune_lr_source(args, plan)
         args.owod_fit_finetune_distill_source = fit_finetune_distill_source(args, plan)
@@ -369,6 +379,15 @@ def validate_checkpoint(args, checkpoint, resume=False):
     if fit != saved_fit and not (from_registered_parent or from_fit_increment):
         raise ValueError('Cannot mix fit-only diagnostic and official checkpoints or change diagnostic plans')
     registered_adaptation = from_registered_parent and getattr(args, 'owod_fit_adaptation', None)
+    mask = getattr(args, 'owod_fit_training_class_mask', None)
+    if mask is not None and not from_registered_parent:
+        if (saved_fit != fit or getattr(saved, 'owod_fit_training_class_mask', None) != mask
+                or getattr(saved, 'discovery_duplicate_novelty_iou', None) != args.discovery_duplicate_novelty_iou
+                or getattr(saved, 'owod_current_class_ids', None) != mask['visible_current']
+                or getattr(saved, 'owod_known_class_ids', None) != args.owod_known_class_ids):
+            raise ValueError('Masked Task 2 requires the same registered classes and duplicate setting')
+    masked_phase_transition = (mask is not None and not resume and args.owod_phase == 'finetune'
+                               and getattr(saved, 'owod_phase', None) == 'increment')
     offset = getattr(args, 'discovery_pseudo_epoch_offset', 0)
     saved_offset = getattr(saved, 'discovery_pseudo_epoch_offset', 0)
     if resume:
@@ -464,7 +483,8 @@ def validate_checkpoint(args, checkpoint, resume=False):
                       'discovery_transfer_threshold', 'discovery_warmup', 'discovery_top_k',
                       'discovery_saliency_threshold', 'discovery_consistency_threshold',
                       'distill_class_coef', 'distill_bbox_coef', 'distill_score_threshold', 'distill_max_queries'):
-            if field == 'distill_class_coef' and (registered_adaptation or (from_fit_increment and distill_source)):
+            if field == 'distill_class_coef' and (registered_adaptation or masked_phase_transition
+                                                   or (from_fit_increment and distill_source)):
                 continue
             if getattr(saved, field, None) != getattr(args, field, None):
                 raise ValueError(f'Discovery checkpoint cannot change {field}')
@@ -490,7 +510,8 @@ def validate_checkpoint(args, checkpoint, resume=False):
         for index, spec in enumerate(specs, start=1):
             record = manifest['stages'][index]
             old = set(record['active_classes']) - set(record['classes'])
-            if (spec['stage'] != index or set(spec['class_ids']) != set(record['classes'])
+            current = mask['visible_current'] if mask is not None and index == 1 else record['classes']
+            if (spec['stage'] != index or set(spec['class_ids']) != set(current)
                     or set(spec['old_ids']) != old
                     or spec['rank'] != args.graph_adapter_rank
                     or spec['last_n'] != args.graph_adapter_last_n
