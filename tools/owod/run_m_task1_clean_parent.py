@@ -10,13 +10,14 @@ import sys
 from filelock import FileLock
 import torch
 
+from datasets import build_dataset
 from main import get_args_parser, load_local_checkpoint, main as train_detector
 from models.graph_local.discovery import build
 from models.ops.functions.ms_deform_attn_func import MSDA
 from tools.owod.calibrate_interference_gnn import get_parser as calibration_parser
 from tools.owod.gnn_calibration import set_seed
 from tools.owod.probe_formal_top50_coverage import verified
-from tools.owod.protocol import file_sha256, read_json
+from tools.owod.protocol import file_sha256, read_json, resolve_image_root
 from tools.owod.run_m_task1_known_iou_quality import model_fingerprint
 from tools.owod.run_s_task1_fresh_reference import pin_json
 from tools.owod.screening_data import write_json
@@ -30,11 +31,13 @@ def training_args(plan, arm, output, device):
     manifest = verified(plan['manifest'])
     screen = verified(plan['screening'])
     backbone = verified(plan['backbone'])
+    image_root = resolve_image_root(manifest, read_json(manifest))
     budget = plan['budget']
     args = get_args_parser().parse_args([
         '--owod-manifest', str(manifest), '--owod-stage', '0', '--owod-phase', 'increment',
         '--owod-recipe', 'ow-detr-paper', '--owod-screening', str(screen), '--owod-discovery',
         '--discovery-scoring', 'focal', '--discovery-warmup', '1', '--backbone-weights', str(backbone),
+        '--coco_path', str(image_root),
         '--device', device, '--output_dir', str(output / arm / 'increment'),
         '--epochs', str(budget['epochs']), '--lr_drop', str(budget['epochs']),
         '--lr', '5e-5', '--lr_backbone', '5e-6', '--batch_size', str(budget['batch']),
@@ -70,6 +73,10 @@ def preflight_arm(plan, arm, output):
     image_root = Path(args.owod_image_root)
     if any(not (image_root / row['file_name']).is_file() for data in (train, valid) for row in data['images']):
         raise FileNotFoundError('The remote sealed Task 1 image roster is incomplete')
+    for split, expected in (('train', train), ('val', valid)):
+        dataset = build_dataset(image_set=split, args=args)
+        if set(dataset.ids) != {row['id'] for row in expected['images']}:
+            raise ValueError(f'The {split} loader differs from the sealed Task 1 image roster')
     set_seed(args.seed)
     model, criterion, post = build(args)
     if not model.known_ids == criterion.known_ids == criterion.base.active_class_ids == post['bbox'].known_ids == known:
