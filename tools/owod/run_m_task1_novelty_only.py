@@ -1,4 +1,4 @@
-"""Run the single-arm novelty ablation against the archived G0-3 odd fold."""
+"""Run the single-arm novelty ablation against an archived G0-3 fold."""
 
 from argparse import ArgumentParser
 import os
@@ -19,7 +19,7 @@ from tools.owod.run_s_task1_fresh_reference import fit, pin_json
 from tools.owod.screening_data import write_json
 
 
-FOLD = 'visible_odd'
+FOLDS = ('visible_even', 'visible_odd')
 ARM = 'novelty_only'
 TREATMENT = {'ambiguous_objectness_weight': 1., 'duplicate_novelty_iou': .5}
 
@@ -37,6 +37,17 @@ def comparison(references, endpoint, gate):
         modes[mode] = dict(control=control, joint=joint, novelty_only=candidate,
                            deltas={key: candidate[key] - control[key] for key in METRICS if key != 'unknown_gt'},
                            aose_reduction_retained=(control['a_ose'] - candidate['a_ose']) / drop)
+    if 'aose_relative_max' in gate:
+        checks = {}
+        for mode, values in modes.items():
+            deltas = values['deltas']
+            checks[mode] = dict(
+                a_ose=deltas['a_ose'] <= gate['aose_relative_max'] * values['control']['a_ose'],
+                known_ap50=100 * deltas['known_ap50'] >= gate['known_ap50_min_pp'],
+                unknown_precision=100 * deltas['unknown_precision'] >= gate['unknown_precision_min_pp'],
+                u_recall=100 * deltas['u_recall'] >= gate['u_recall_min_pp'],
+            )
+        return dict(metrics=modes, checks=checks, gate=gate, passed=all(all(row.values()) for row in checks.values()))
     refill = modes['refill']
     deltas = refill['deltas']
     checks = dict(a_ose=refill['aose_reduction_retained'] >= gate['aose_reduction_retained_min'],
@@ -57,7 +68,8 @@ def main():
     original = read_json(verified(plan['original_plan']))
     archived = read_json(verified(plan['original_comparison']))
     budget = original['budget']
-    if ((plan['fold'], plan['arm'], plan['treatment']) != (FOLD, ARM, TREATMENT)
+    fold = plan['fold']
+    if (fold not in FOLDS or (plan['arm'], plan['treatment']) != (ARM, TREATMENT)
             or (original['protocol'], original['task'], original['formal'], original['author_test_evaluations'])
             != ('m-owodb', 1, False, 0)
             or archived['plan_sha256'] != plan['original_plan']['sha256'] or archived['state'] != 'complete'
@@ -65,9 +77,9 @@ def main():
             or original['inference']['rule'] != 'native_representative_refill'
             or original['arms']['control'] != {'ambiguous_objectness_weight': 1., 'duplicate_novelty_iou': None}
             or original['arms']['joint'] != {'ambiguous_objectness_weight': .15, 'duplicate_novelty_iou': .5}):
-        raise ValueError('The odd-fold ablation or original diagnostic changed')
+        raise ValueError('The novelty ablation or original diagnostic changed')
     references = {arm: read_json(verified(plan['reference_endpoints'][arm])) for arm in ('control', 'joint')}
-    if references != archived['folds'][FOLD]:
+    if references != archived['folds'][fold]:
         raise ValueError('The original endpoints disagree with the archived paired result')
     reference = references['control']['identity']
     extension = verified(dict(path=MSDA.__file__, sha256=original['extension_sha256']))
@@ -79,13 +91,13 @@ def main():
     source = Path(__file__).resolve().parents[2]
     commit = subprocess.check_output(['git', '-C', str(source), 'rev-parse', 'HEAD'], text=True).strip()
     output = cli.output.resolve()
-    folder = output / FOLD / ARM
+    folder = output / fold / ARM
     folder.mkdir(parents=True, exist_ok=True)
     with FileLock(str(output / 'run.lock'), timeout=0):
         report_path = output / 'comparison.json'
         if report_path.is_file():
             raise FileExistsError(report_path)
-        args, train, holdout = inputs_for(original, output)[FOLD]
+        args, train, holdout = inputs_for(original, output)[fold]
         control_args = read_json(verified(dict(path=plan['control_args'], sha256=reference['initialization']['args_sha256'])))
         config, model, criterion, post, initial = build_arm(args, TREATMENT, folder)
         expected = dict(control_args, output_dir=str(folder), val_ann=config.val_ann, discovery_duplicate_novelty_iou=.5)
@@ -97,7 +109,7 @@ def main():
         preflight = output / 'preflight.json'
         if cli.preflight:
             pin_json(preflight, identity)
-            print('Verified sealed odd-fold inputs and matched DINO initialization', flush=True)
+            print(f'Verified sealed {fold} inputs and matched DINO initialization', flush=True)
             return
         if read_json(preflight) != identity:
             raise ValueError('The training setup changed after preflight')
@@ -108,13 +120,13 @@ def main():
             if endpoint['identity'] != identity or file_sha256(folder / endpoint['checkpoint']) != endpoint['checkpoint_sha256']:
                 raise ValueError('The saved endpoint is incompatible with the pinned run')
         else:
-            print(f'Training {FOLD}/{ARM} for {config.epochs} rounds', flush=True)
+            print(f'Training {fold}/{ARM} for {config.epochs} rounds', flush=True)
             device = torch.device('cuda:0')
             schedule = dict(max_optimizer_steps_per_fold=budget['rounds_per_arm'] * budget['steps_per_round'])
             checkpoint = fit(dict(schedule=schedule), identity, config, model.to(device), criterion.to(device),
                              train, device, folder)
             entry = dict(source_ids=config.owod_evaluation['image_source_ids'], mixed_images=original['expected_mixed_proxy_images'])
-            score = score_fold(f'{FOLD}-{ARM}', model.eval(), post, holdout, entry, config.owod_known_class_ids,
+            score = score_fold(f'{fold}-{ARM}', model.eval(), post, holdout, entry, config.owod_known_class_ids,
                                config.owod_evaluation, device, dict(gate=original['refill_gate']),
                                select_native_representative_refill, folder, test_split=config.owod_evaluation['test_split'])
             endpoint = dict(identity=identity, checkpoint=checkpoint.name, checkpoint_sha256=file_sha256(checkpoint),
@@ -123,7 +135,7 @@ def main():
             write_json(endpoint_path, endpoint)
         result = comparison(references, endpoint, plan['gate'])
         write_json(report_path, dict(identity, state='complete', endpoint=endpoint, **result))
-        print(f'Completed {FOLD}/{ARM}: {report_path}, passed={result["passed"]}', flush=True)
+        print(f'Completed {fold}/{ARM}: {report_path}, passed={result["passed"]}', flush=True)
 
 
 if __name__ == '__main__':
