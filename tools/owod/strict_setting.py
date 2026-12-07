@@ -28,6 +28,26 @@ def fit_finetune_lr_source(args, plan):
     return source['plan_sha256'], original['optimization']['increment']['rounds'] - 1
 
 
+def fit_finetune_distill_source(args, plan):
+    source = plan.get('finetune_distill_branch')
+    if source is None:
+        return None
+    path = Path(source['plan'])
+    if ('finetune_lr_branch' in plan or args.owod_phase != 'finetune'
+            or file_sha256(path) != source['plan_sha256']):
+        raise ValueError('Fit-only distillation branch requires the original finetune plan')
+    original = read_json(path)
+    baseline = {key: value for key, value in plan.items() if key != 'finetune_distill_branch'}
+    coefficient = plan['adaptation']['distill_class_coef']
+    original_coefficient = original['adaptation']['distill_class_coef']
+    baseline['adaptation'] = dict(plan['adaptation'], distill_class_coef=original_coefficient)
+    if (baseline != original or not math.isfinite(coefficient) or coefficient <= 0
+            or coefficient == original_coefficient or not args.pretrained
+            or file_sha256(Path(args.pretrained)) != source['checkpoint_sha256']):
+        raise ValueError('Fit-only distillation branch changed more than the coefficient or changed its parent')
+    return source['plan_sha256'], original['optimization']['increment']['rounds'] - 1
+
+
 def configure_run(args):
     if getattr(args, 'task2_refill_same_class_overlap', False) and not getattr(args, 'task2_protected_refill', False):
         raise ValueError('Same-class overlap requires Task 2 protected refill')
@@ -265,6 +285,7 @@ def configure_run(args):
         args.owod_fit_adaptation = adaptation
         args.owod_fit_diagnostic_sha256 = fit[1]
         args.owod_fit_finetune_lr_source = fit_finetune_lr_source(args, plan)
+        args.owod_fit_finetune_distill_source = fit_finetune_distill_source(args, plan)
         args.train_ann = str(fit_files['increment_train' if phase == 'increment' else 'train'])
         # main constructs a validation loader even when evaluation is disabled.
         args.val_ann = args.train_ann
@@ -339,11 +360,12 @@ def validate_checkpoint(args, checkpoint, resume=False):
     saved_fit = getattr(saved, 'owod_fit_diagnostic_sha256', None)
     from_registered_parent = (fit and not saved_fit and not resume and args.owod_stage == 1
                               and args.owod_phase == 'increment' and getattr(saved, 'owod_stage', None) == 0)
-    lr_source = getattr(args, 'owod_fit_finetune_lr_source', None)
-    from_fit_increment = (fit and lr_source and not resume and args.owod_stage == 1
+    distill_source = getattr(args, 'owod_fit_finetune_distill_source', None)
+    branch_source = distill_source or getattr(args, 'owod_fit_finetune_lr_source', None)
+    from_fit_increment = (fit and branch_source and not resume and args.owod_stage == 1
                           and args.owod_phase == 'finetune' and getattr(saved, 'owod_stage', None) == 1
                           and getattr(saved, 'owod_phase', None) == 'increment'
-                          and (saved_fit, checkpoint.get('epoch')) == lr_source)
+                          and (saved_fit, checkpoint.get('epoch')) == branch_source)
     if fit != saved_fit and not (from_registered_parent or from_fit_increment):
         raise ValueError('Cannot mix fit-only diagnostic and official checkpoints or change diagnostic plans')
     registered_adaptation = from_registered_parent and getattr(args, 'owod_fit_adaptation', None)
@@ -442,7 +464,7 @@ def validate_checkpoint(args, checkpoint, resume=False):
                       'discovery_transfer_threshold', 'discovery_warmup', 'discovery_top_k',
                       'discovery_saliency_threshold', 'discovery_consistency_threshold',
                       'distill_class_coef', 'distill_bbox_coef', 'distill_score_threshold', 'distill_max_queries'):
-            if field == 'distill_class_coef' and registered_adaptation:
+            if field == 'distill_class_coef' and (registered_adaptation or (from_fit_increment and distill_source)):
                 continue
             if getattr(saved, field, None) != getattr(args, field, None):
                 raise ValueError(f'Discovery checkpoint cannot change {field}')
