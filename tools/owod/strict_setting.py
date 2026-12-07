@@ -48,6 +48,32 @@ def fit_finetune_distill_source(args, plan):
     return source['plan_sha256'], original['optimization']['increment']['rounds'] - 1
 
 
+def fit_masked_finetune_source(args, plan):
+    source = plan.get('masked_finetune_branch')
+    if source is None:
+        return None
+    path = Path(source['plan'])
+    if (args.owod_phase != 'finetune' or 'finetune_lr_branch' in plan or 'finetune_distill_branch' in plan
+            or file_sha256(path) != source['plan_sha256']):
+        raise ValueError('Masked finetune branch requires its original increment plan')
+    original = read_json(path)
+    baseline = {key: value for key, value in plan.items() if key != 'masked_finetune_branch'}
+    baseline['optimization'] = dict(baseline['optimization'])
+    duration = baseline['optimization']['balanced_finetune']
+    original_lr = original['optimization']['balanced_finetune']['lr']
+    baseline['optimization']['balanced_finetune'] = dict(duration, lr=original_lr)
+    rank = source['known_rank_coef']
+    if (baseline != original or not original.get('training_class_mask')
+            or original['adaptation']['localization'] != 'decoder-bbox'
+            or original['adaptation']['duplicate_novelty_iou'] is not None
+            or rank not in (0., 1.) or args.discovery_known_rank_coef != rank
+            or duration['lr'] not in (original_lr, original_lr / 2)
+            or (not rank and duration['lr'] == original_lr)
+            or not args.pretrained or file_sha256(Path(args.pretrained)) != source['checkpoint_sha256']):
+        raise ValueError('Masked finetune branch changed its parent or a setting outside the registered comparison')
+    return source['plan_sha256'], original['optimization']['increment']['rounds'] - 1
+
+
 def configure_run(args):
     if getattr(args, 'task2_refill_same_class_overlap', False) and not getattr(args, 'task2_protected_refill', False):
         raise ValueError('Same-class overlap requires Task 2 protected refill')
@@ -296,6 +322,7 @@ def configure_run(args):
         args.owod_fit_diagnostic_sha256 = fit[1]
         args.owod_fit_finetune_lr_source = fit_finetune_lr_source(args, plan)
         args.owod_fit_finetune_distill_source = fit_finetune_distill_source(args, plan)
+        args.owod_fit_masked_finetune_source = fit_masked_finetune_source(args, plan)
         args.train_ann = str(fit_files['increment_train' if phase == 'increment' else 'train'])
         # main constructs a validation loader even when evaluation is disabled.
         args.val_ann = args.train_ann
@@ -371,7 +398,8 @@ def validate_checkpoint(args, checkpoint, resume=False):
     from_registered_parent = (fit and not saved_fit and not resume and args.owod_stage == 1
                               and args.owod_phase == 'increment' and getattr(saved, 'owod_stage', None) == 0)
     distill_source = getattr(args, 'owod_fit_finetune_distill_source', None)
-    branch_source = distill_source or getattr(args, 'owod_fit_finetune_lr_source', None)
+    masked_finetune_source = getattr(args, 'owod_fit_masked_finetune_source', None)
+    branch_source = masked_finetune_source or distill_source or getattr(args, 'owod_fit_finetune_lr_source', None)
     from_fit_increment = (fit and branch_source and not resume and args.owod_stage == 1
                           and args.owod_phase == 'finetune' and getattr(saved, 'owod_stage', None) == 1
                           and getattr(saved, 'owod_phase', None) == 'increment'
@@ -379,9 +407,11 @@ def validate_checkpoint(args, checkpoint, resume=False):
     if fit != saved_fit and not (from_registered_parent or from_fit_increment):
         raise ValueError('Cannot mix fit-only diagnostic and official checkpoints or change diagnostic plans')
     registered_adaptation = from_registered_parent and getattr(args, 'owod_fit_adaptation', None)
+    from_masked_finetune_parent = from_fit_increment and masked_finetune_source
     mask = getattr(args, 'owod_fit_training_class_mask', None)
     if mask is not None and not from_registered_parent:
-        if (saved_fit != fit or getattr(saved, 'owod_fit_training_class_mask', None) != mask
+        if ((saved_fit != fit and not from_masked_finetune_parent)
+                or getattr(saved, 'owod_fit_training_class_mask', None) != mask
                 or getattr(saved, 'discovery_duplicate_novelty_iou', None) != args.discovery_duplicate_novelty_iou
                 or getattr(saved, 'owod_current_class_ids', None) != mask['visible_current']
                 or getattr(saved, 'owod_known_class_ids', None) != args.owod_known_class_ids):
@@ -473,6 +503,8 @@ def validate_checkpoint(args, checkpoint, resume=False):
                                ('screen_small_box_quality_rank', False),
                                ('screen_rank_feature_grad_scale', 1.),
                                ('screen_detach_rank_features', False)):
+            if field == 'discovery_known_rank_coef' and from_masked_finetune_parent:
+                continue
             if getattr(saved, field, default) != getattr(args, field, default):
                 raise ValueError(f'Discovery checkpoint cannot change {field}')
         if (getattr(args, 'discovery_objectness_loss', 'balanced-bce') == 'focal'
