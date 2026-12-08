@@ -1,4 +1,4 @@
-"""Pair the selected G1-2e recipe and frozen control on sealed S Task 2 inputs."""
+"""Compare the selected G1-2e recipe and frozen control on sealed Task 2 inputs."""
 
 from argparse import ArgumentParser
 from pathlib import Path
@@ -22,15 +22,39 @@ from tools.owod.strict_setting import configure_run
 
 
 CANDIDATE = 'known_rank_current_distill'
-GATE = {'current_ap50': .01, 'previous_ap50': -.01, 'u_recall': -.005, 'wi': .002}
+GATES = {'s-owodb': {'current_ap50': .01, 'previous_ap50': -.01, 'u_recall': -.005, 'wi': .002},
+         'm-owodb': {'current_ap50': .012, 'previous_ap50': -.01, 'known_ap50': .005, 'u_recall': 0., 'wi': .002}}
+M_HOLDOUT_SHA = '5e54e27d20cb831dd54e72e2f74e9ae63ab28287c12e31b19edbc5264ac9296d'
 
 
-def prepare(plan, seal, output):
+def registered_cohort(plan):
+    if plan['protocol'] == 's-owodb':
+        cohort = read_json(verified_fit_path(plan['data_seal']))
+        return cohort, cohort['files']['holdout'], {'data_seal': plan['data_seal']}
+    cohort = read_json(verified_fit_path(plan['masked_source_plan']))
+    if (cohort['protocol'], cohort['task'], cohort['formal']) != ('m-owodb', 2, False):
+        raise ValueError('Expected the archived M Task 2 masking plan')
+    exclusion = read_json(verified_fit_path(plan['parent_exclusion_seal']))
+    holdout = plan['holdout']
+    if (holdout['sha256'] != M_HOLDOUT_SHA or holdout['images'] != exclusion['task2_holdout_images']
+            or exclusion['screening']['sha256'] != plan['parent_screen']['sha256']
+            or any(exclusion['overlap_counts'].values())):
+        raise ValueError('M Task 2 holdout must match the zero-overlap parent seal')
+    panel = read_json(verified_fit_path(holdout))
+    expected = {source for fold in cohort['scoring_folds'].values() for source in fold['sources_and_fingerprints']}
+    if {image['owod_source_id'] for image in panel['images']} != expected or len(expected) != holdout['images']:
+        raise ValueError('M Task 2 holdout differs from the archived scoring identities')
+    cohort['parent_screen'] = plan['parent_screen']
+    return cohort, holdout, {key: cohort[key] for key in ('fit_inputs', 'scoring_folds')}
+
+
+def prepare(plan, cohort, fit_inputs, output):
     template = read_json(verified_fit_path(plan['benchmark_template']))
-    parent = verified_fit_path(plan['checkpoint'])
-    gnn = verified_fit_path(plan['gnn'])
     commands, plans = {}, {}
     for arm, treatment in ((FROZEN, FROZEN), (CANDIDATE, DECODER)):
+        source = plan if plan['protocol'] == 's-owodb' else plan['parents'][arm]
+        parent = verified_fit_path(source['checkpoint'])
+        gnn = verified_fit_path(source['gnn'])
         localization, inc_coef, ft_coef, ft_lr, _ = ARMS[treatment]
         folders = {'increment': output / arm / 'increment', 'finetune': output / arm / 'finetune'}
         optimization = dict(seed=42, batch_per_gpu=2, weight_decay=1e-4,
@@ -39,11 +63,11 @@ def prepare(plan, seal, output):
         adaptation = dict(localization=localization, distill_class_coef=inc_coef,
                           finetune_distill_class_coef=ft_coef, duplicate_novelty_iou=None,
                           current_distill_finetune=arm == CANDIDATE)
-        arm_plan = dict(protocol='s-owodb', task=2, formal=False, author_test_evaluations=0,
-                        data_manifest=seal['data_manifest'],
-                        data_seal=plan['data_seal'], parent_screen=seal['parent_screen'],
-                        training_class_mask=seal['training_class_mask'], optimization=optimization,
-                        adaptation=adaptation, parent=dict(fresh_formal_parent=plan['checkpoint'], parent_gnn=plan['gnn']))
+        arm_plan = dict(protocol=plan['protocol'], task=2, formal=False, author_test_evaluations=0,
+                        data_manifest=cohort['data_manifest'], parent_screen=cohort['parent_screen'],
+                        training_class_mask=cohort['training_class_mask'], optimization=optimization,
+                        adaptation=adaptation, parent=dict(fresh_formal_parent=source['checkpoint'], parent_gnn=source['gnn']),
+                        **fit_inputs)
         path = output / arm / 'plan.json'
         pin(path, arm_plan)
         digest = file_sha256(path)
@@ -61,6 +85,10 @@ def prepare(plan, seal, output):
                          '--graph-gnn-checkpoint': gnn}
             for flag, value in overrides.items():
                 command[command.index(flag) + 1] = str(value)
+            if '--owod-screening' in command:
+                command[command.index('--owod-screening') + 1] = cohort['parent_screen']['path']
+            else:
+                command.extend(['--owod-screening', cohort['parent_screen']['path']])
             command.extend(['--skip-eval', '--owod-fit-diagnostic', str(path), digest,
                             '--distill-class-coef', str(coef), '--instance-cache', str(output / 'retrieval')])
             if arm == CANDIDATE and phase == 'finetune':
@@ -78,50 +106,56 @@ def main():
     parser.add_argument('--preflight', action='store_true')
     args = parser.parse_args()
     plan = read_json(verified_fit_path({'path': args.plan, 'sha256': args.plan_sha256}))
-    if plan['recipe'] != CANDIDATE or plan['formal'] or plan['protocol'] != 's-owodb':
-        raise ValueError('Expected the registered S Task 2 G1-2e selection')
+    if plan['recipe'] != CANDIDATE or plan['formal'] or plan['protocol'] not in GATES:
+        raise ValueError('Expected the registered Task 2 G1-2e selection')
+    if plan['protocol'] == 'm-owodb' and any(
+            plan['parents'][FROZEN][key]['sha256'] == plan['parents'][CANDIDATE][key]['sha256']
+            for key in ('checkpoint', 'gnn')):
+        raise ValueError('M Task 2 requires both distinct Task 1 parents and their own GNNs')
     extension = Path(MSDA.__file__).resolve()
     if extension.parent != Path.cwd() or file_sha256(extension) != EXTENSION_SHA:
         raise ValueError('Use the verified extension in the shared repository root')
-    seal = read_json(verified_fit_path(plan['data_seal']))
-    manifest_path = verified_fit_path(seal['data_manifest'])
+    cohort, holdout, fit_inputs = registered_cohort(plan)
+    manifest_path = verified_fit_path(cohort['data_manifest'])
     manifest = read_json(manifest_path)
+    gate = GATES[plan['protocol']]
     output = args.output.resolve()
     output.mkdir(parents=True, exist_ok=True)
     with FileLock(str(output / 'run.lock'), timeout=0):
-        plans, commands = prepare(plan, seal, output)
+        plans, commands = prepare(plan, cohort, fit_inputs, output)
         commit = subprocess.check_output(['git', '-C', str(Path(__file__).resolve().parents[2]),
                                           'rev-parse', 'HEAD'], text=True).strip()
         identity = dict(commit=commit, plan_sha256=args.plan_sha256, author_test_evaluations=0, formal=False,
-                        protocol='s-owodb', task=2, commands=commands, arm_plans=plans, gate=GATE,
+                        protocol=plan['protocol'], task=2, commands=commands, arm_plans=plans, gate=gate,
                         selection_view='native_representative_refill')
         preflight = output / 'preflight.json'
         previous = manifest['stages'][0]['classes']
-        current = seal['training_class_mask']['visible_current']
+        current = cohort['training_class_mask']['visible_current']
         if args.preflight:
-            _, metadata = load_gnn_checkpoint(Path(plan['gnn']['path']))
             for arm, phases in commands.items():
                 verify_commands(phases, plans[arm])
                 fit = get_args_parser().parse_args(phases['increment'])
                 configure_run(fit)
+                _, metadata = load_gnn_checkpoint(Path(fit.graph_gnn_checkpoint))
                 validate_gnn_metadata(metadata, fit, fit.pretrained)
                 ft = get_args_parser().parse_args(phases['finetune'])
                 configure_run(ft)
                 if ft.distill_old_class_ids != (current if arm == CANDIDATE else previous):
-                    raise ValueError('S Task 2 finetune distillation classes changed')
+                    raise ValueError('Task 2 finetune distillation classes changed')
             pin(preflight, identity)
             return
         if read_json(preflight) != identity:
-            raise ValueError('The S Task 2 run differs from the completed CPU preflight')
+            raise ValueError('Task 2 run differs from the completed CPU preflight')
         gpu = os.environ.get('CUDA_VISIBLE_DEVICES', '')
         if not gpu.startswith('GPU-') or ',' in gpu or torch.cuda.device_count() != 1 or (
                 torch.cuda.get_device_name(0) != 'NVIDIA GeForce RTX 3090'):
             raise ValueError('Bind one verified idle RTX 3090 by UUID')
-        panel = verified_fit_path(seal['files']['holdout'])
+        panel = verified_fit_path(holdout)
         dataset, loader = make_loader(resolve_image_root(manifest_path, manifest), panel, batch=1, workers=2)
-        if len(dataset) != seal['files']['holdout']['images']:
-            raise ValueError('S Task 2 holdout loader lost images')
-        specification = dict(manifest['evaluation'], test_split='sealed_s_task2_training_class_mask',
+        if len(dataset) != holdout['images']:
+            raise ValueError('Task 2 holdout loader lost images')
+        protocol_prefix = plan['protocol'][0]
+        specification = dict(manifest['evaluation'], test_split=f'sealed_{protocol_prefix}_task2_training_class_mask',
                              duplicate_test_entries=0,
                              image_source_ids=[row['owod_source_id'] for row in read_json(panel)['images']])
         rows = {}
@@ -135,14 +169,14 @@ def main():
                     report = read_json(scored) if scored.exists() else measure(
                         endpoint, loader, dataset, specification, previous, current)
                     if report['endpoint'] != endpoint:
-                        raise ValueError('S Task 2 heldout report differs from its endpoint')
+                        raise ValueError('Task 2 heldout report differs from its endpoint')
                     pin(scored, report)
                     rows[arm] = report
         view = identity['selection_view']
         frozen = rows[FROZEN]['views'][view]['metrics']
         delta = {key: value - frozen[key] for key, value in rows[CANDIDATE]['views'][view]['metrics'].items()}
-        checks = {key: delta[key] >= GATE[key] for key in ('current_ap50', 'previous_ap50', 'u_recall')}
-        checks.update(wi=delta['wi'] <= GATE['wi'], a_ose=delta['a_ose'] < 0)
+        checks = {key: delta[key] >= minimum for key, minimum in gate.items() if key != 'wi'}
+        checks.update(wi=delta['wi'] <= gate['wi'], a_ose=delta['a_ose'] < 0)
         pin(output / 'comparison.json', dict(identity, status='complete', rows=rows, delta=delta,
                                              checks=checks, passed=all(checks.values())))
 
