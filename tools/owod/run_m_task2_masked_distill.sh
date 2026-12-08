@@ -11,6 +11,7 @@ mode=${2:-}
 case "$mode" in
     attribution) run=m-task2-g1-2c-attribution-20261207; window=m-t2-g1-2c ;;
     finetune) run=m-task2-g1-2d-current-preservation-20261207; window=m-t2-g1-2d ;;
+    g1-2e) run=m-task2-g1-2e-finetune-protection-20261208; window=m-t2-g1-2e ;;
     '') ;;
     *) exit 2 ;;
 esac
@@ -39,6 +40,9 @@ case "$gpu" in
     *) exit 2 ;;
 esac
 test -s "$out/preflight.json"
+if [[ "$mode" = g1-2e ]]; then
+    test "$(cat "$out/preflight-exit-code")" = 0
+fi
 test ! -e "$out/comparison.json"
 tmux has-session -t '=zhy'
 exec 9>"$out/startup.lock"
@@ -57,6 +61,10 @@ if [[ -f "$out/exit-code" ]]; then
     mv "$out/exit-code" "$out/exit-code.$(date +%s)"
 fi
 trap 'status=$?; printf "%s\n" "$status" >"$out/exit-code.tmp"; mv "$out/exit-code.tmp" "$out/exit-code"' EXIT
+if [[ ${1:-} = g1-2e ]]; then
+    exec 7>"$(dirname "$out")/gpu-$gpu.lock"
+    flock -n 7
+fi
 test "$(git -C "$source" rev-parse HEAD)" = "$commit"
 test -z "$(git -C "$source" status --porcelain)"
 gpus=$(nvidia-smi --query-gpu=uuid,name,memory.used --format=csv,noheader,nounits)
@@ -102,6 +110,10 @@ torch.cuda.synchronize()
 assert value.grad is not None and torch.isfinite(value.grad).all()
 print('CUDA and MSDA forward/backward passed')
 PY
+if [[ ${1:-} = g1-2e ]]; then
+    apps=$(nvidia-smi --query-compute-apps=gpu_uuid,pid --format=csv,noheader,nounits)
+    awk -F', *' -v uuid="$gpu" '$1==uuid {found=1} END {exit found}' <<<"$apps"
+fi
 "$python" -B -u "$entry" "$@" --output "$out"
 BASH
 )

@@ -60,17 +60,37 @@ def fit_masked_finetune_source(args, plan):
     baseline = {key: value for key, value in plan.items() if key != 'masked_finetune_branch'}
     baseline['optimization'] = dict(baseline['optimization'])
     duration = baseline['optimization']['balanced_finetune']
-    original_lr = original['optimization']['balanced_finetune']['lr']
-    baseline['optimization']['balanced_finetune'] = dict(duration, lr=original_lr)
+    original_duration = original['optimization']['balanced_finetune']
+    original_lr = original_duration['lr']
     rank = source['known_rank_coef']
+    protections = source.get('protections')
+    if protections is None:
+        baseline['optimization']['balanced_finetune'] = dict(duration, lr=original_lr)
+        valid_schedule = (duration['lr'] in (original_lr, original_lr / 2)
+                          and (rank or duration['lr'] != original_lr))
+    else:
+        if (not isinstance(protections, list) or not 1 <= len(protections) <= 2
+                or any(item not in ('current_distill', 'short_2ep', 'protected_decoder') for item in protections)
+                or len(set(protections)) != len(protections)):
+            raise ValueError('Unregistered masked finetune protections')
+        expected_duration = dict(original_duration)
+        if 'short_2ep' in protections:
+            expected_duration.update(rounds=2, lr_drop=1)
+        valid_schedule = (rank == 1. and original_duration['rounds'] == 4
+                          and original_duration['lr_drop'] == 3 and original_lr == 1.5e-5
+                          and original['adaptation']['finetune_distill_class_coef'] == 2.
+                          and duration == expected_duration
+                          and args.decoder_bbox_lr_mult == (0.1 if 'protected_decoder' in protections else 1.))
+        baseline['optimization']['balanced_finetune'] = original_duration
     if (baseline != original or not original.get('training_class_mask')
             or original['adaptation']['localization'] != 'decoder-bbox'
             or original['adaptation']['duplicate_novelty_iou'] is not None
             or rank not in (0., 1.) or args.discovery_known_rank_coef != rank
-            or duration['lr'] not in (original_lr, original_lr / 2)
-            or (not rank and duration['lr'] == original_lr)
+            or not valid_schedule
             or not args.pretrained or file_sha256(Path(args.pretrained)) != source['checkpoint_sha256']):
         raise ValueError('Masked finetune branch changed its parent or a setting outside the registered comparison')
+    if protections is not None:
+        args.owod_fit_masked_finetune_protections = protections
     return source['plan_sha256'], original['optimization']['increment']['rounds'] - 1
 
 
@@ -371,6 +391,8 @@ def configure_run(args):
                 raise ValueError('Discovery preservation requires its preceding --pretrained checkpoint, also on resume')
             args.old_class_distillation = True
             args.distill_old_class_ids = list(previous)
+            if 'current_distill' in getattr(args, 'owod_fit_masked_finetune_protections', ()):
+                args.distill_old_class_ids = list(args.owod_current_class_ids)
         if getattr(args, 'screen_no_distill', False):
             args.old_class_distillation = False
             args.distill_old_class_ids = []
@@ -457,7 +479,10 @@ def validate_checkpoint(args, checkpoint, resume=False):
                  and args.owod_phase == 'increment' and getattr(saved, 'owod_stage', None) == 0
                  and getattr(saved, 'owod_phase', None) == 'increment'
                  and not getattr(saved, 'graph_adapter_specs', []))
-    if not branching and getattr(saved, 'decoder_bbox_lr_mult', 1.) != getattr(args, 'decoder_bbox_lr_mult', 1.):
+    protected_finetune = (from_masked_finetune_parent
+                          and 'protected_decoder' in getattr(args, 'owod_fit_masked_finetune_protections', ()))
+    if (not (branching or protected_finetune)
+            and getattr(saved, 'decoder_bbox_lr_mult', 1.) != getattr(args, 'decoder_bbox_lr_mult', 1.)):
         raise ValueError('Decoder/bbox LR multiplier differs from the checkpoint')
     if shared_parent and (not getattr(args, 'owod_screening_sha256', None) or args.owod_stage != 1
                           or not getattr(args, 'owod_discovery', False)

@@ -2,6 +2,7 @@
 
 from argparse import ArgumentParser
 from collections import Counter
+from itertools import combinations
 import os
 from pathlib import Path
 import subprocess
@@ -29,6 +30,11 @@ SOURCE = Path('output/dual-protocol-reactivation-20261201').resolve()
 CONTROL_DIR = SOURCE / 'm-task2-g1-2b-masked-distill-20261207'
 CONTROL_SHA = '3f3af33c58f9f374c1452a28d1db081eefe84d5a7b8002bbae792f8020980cad'
 ATTRIBUTION_DIR = SOURCE / 'm-task2-g1-2c-attribution-20261207'
+G1_2D_COMPARISON = SOURCE / 'm-task2-g1-2d-current-preservation-20261207' / 'comparison.json'
+G1_2D_SHA = '684cbac67634249b5cbe8f19dd172220b6f6f8a900d1ca4ab084f818b67e6cc4'
+G1_2E_PARENT_SHA = '6c716e6b81060adc1fe9411cf95320fed55d28b59af27df52f1564f9c520accb'
+PROTECTIONS = ('current_distill', 'short_2ep', 'protected_decoder')
+TIER_2_MINIMUMS = dict(current_ap50=.012, previous_ap50=.01, known_ap50=.015, u_recall=.01)
 PREDICTION_FIELDS = ('scores', 'labels', 'boxes')
 METRICS = ('previous_ap50', 'current_ap50', 'known_ap50')
 
@@ -266,9 +272,133 @@ def finetune(output, identity, inputs, preflight):
     print(f'Completed G1-2d: {winner}', flush=True)
 
 
+def protection_arm(protections):
+    return 'known_rank_' + '_and_'.join(protections)
+
+
+def protection_commands(output, source_plan, known_rank, parent):
+    template = known_rank['commands']['known_rank']
+    fit_index = template.index('--owod-fit-diagnostic')
+    base = checked(*template[fit_index + 1:fit_index + 3])
+    source = base['masked_finetune_branch']
+    if (parent != known_rank['parent'] or parent['sha256'] != G1_2E_PARENT_SHA
+            or parent['epoch'] != 9 or file_sha256(Path(parent['checkpoint'])) != G1_2E_PARENT_SHA
+            or source['known_rank_coef'] != 1. or source['checkpoint_sha256'] != G1_2E_PARENT_SHA
+            or checked(source['plan'], source['plan_sha256']) != source_plan
+            or base['optimization']['balanced_finetune'] != source_plan['optimization']['balanced_finetune']
+            or template[template.index('--pretrained') + 1] != parent['checkpoint']):
+        raise ValueError('G1-2e must use the pinned G1-2d known-rank base and G1-2b increment parent')
+    commands = {}
+    candidates = [(item,) for item in PROTECTIONS] + list(combinations(PROTECTIONS, 2))
+    for protections in candidates:
+        arm = protection_arm(protections)
+        optimization = dict(base['optimization'])
+        duration = dict(optimization['balanced_finetune'])
+        if 'short_2ep' in protections:
+            duration.update(rounds=2, lr_drop=1)
+        optimization['balanced_finetune'] = duration
+        branch = dict(base, optimization=optimization,
+                      masked_finetune_branch=dict(source, protections=list(protections)))
+        path = output / arm / 'plan.json'
+        pin(path, branch)
+        command = list(template)
+        for flag, value in (('--output_dir', output / arm / 'finetune'), ('--epochs', duration['rounds']),
+                            ('--lr_drop', duration['lr_drop'])):
+            command[command.index(flag) + 1] = str(value)
+        if 'protected_decoder' in protections:
+            command.extend(['--decoder-bbox-lr-mult', '0.1'])
+        command[fit_index + 1:fit_index + 3] = [str(path), file_sha256(path)]
+        commands[arm] = dict(command=command, protections=list(protections),
+                             optimizer_updates=871 * duration['rounds'])
+    return commands
+
+
+def protection_gates(metrics, frozen):
+    delta = {key: value - frozen[key] for key, value in metrics.items()}
+    tier1 = {key: delta[key] >= GATE[key] for key in ('current_ap50', 'previous_ap50', 'u_recall')}
+    tier1.update(wi=delta['wi'] <= GATE['wi'], a_ose=delta['a_ose'] < 0)
+    tier2 = {key: delta[key] >= minimum for key, minimum in TIER_2_MINIMUMS.items()}
+    tier2.update(wi=delta['wi'] < 0, a_ose=delta['a_ose'] < 0)
+    return dict(deltas_vs_frozen=delta, tier1_checks=tier1, tier2_checks=tier2)
+
+
+def finetune_protection(output, identity, inputs, preflight):
+    control, source_plan, root, panel, specification, previous, current = inputs
+    known_rank = checked(G1_2D_COMPARISON, G1_2D_SHA)
+    view = 'native_representative_refill'
+    if (known_rank['status'], known_rank['selection_view'], known_rank['control_sha256'],
+            known_rank['author_test_evaluations']) != ('complete', view, CONTROL_SHA, 0):
+        raise ValueError('G1-2e requires the archived G1-2d comparison')
+    parent = control['rows'][DECODER]['increment']['endpoint']
+    commands = protection_commands(output, source_plan, known_rank, parent)
+    singles = [protection_arm((item,)) for item in PROTECTIONS]
+    registered = dict(identity, g1_2d_comparison_sha256=G1_2D_SHA, parent=parent, selection_view=view,
+                      tier1_gate=GATE, tier2_minimums=TIER_2_MINIMUMS, combo_minimum_gain=.004,
+                      single_factor_arms=singles, commands=commands)
+    dataset, loader = make_loader(root, panel, batch=1, workers=0 if preflight else 2)
+    if len(dataset) != 384:
+        raise ValueError('G1-2e requires the registered 384-image holdout')
+    if preflight:
+        payload = load_local_checkpoint(parent['checkpoint'])
+        for options in commands.values():
+            config = get_args_parser().parse_args(options['command'])
+            configure_run(config)
+            validate_checkpoint(config, payload)
+            target = current if 'current_distill' in options['protections'] else previous
+            if (config.paper_comparable_protocol or not config.skip_eval or config.distill_old_class_ids != target
+                    or config.discovery_duplicate_novelty_iou is not None
+                    or len(build_dataset(image_set='train', args=config)) != 1743
+                    or len(build_dataset(image_set='val', args=config)) != 1743):
+                raise ValueError('G1-2e preflight found a changed fit cohort or distillation target')
+        pin(output / 'preflight.json', registered)
+        return
+    if read_json(output / 'preflight.json') != registered:
+        raise ValueError('G1-2e commands differ from the CPU preflight')
+    frozen = control['rows'][FROZEN]['finetune']['views'][view]['metrics']
+    base = known_rank['rows']['known_rank']['views'][view]['metrics']
+    fallback = protection_gates(base, frozen)
+    if not all(fallback['tier2_checks'].values()):
+        raise ValueError('G1-2d known-rank endpoint no longer qualifies for the registered Tier 2 fallback')
+    rows = {}
+    queue = list(singles)
+    combo = None
+    for arm in queue:
+        folder = output / arm / 'finetune'
+        print(f'Running {arm}/finetune', flush=True)
+        trained = train_phase('finetune', commands[arm]['command'], folder)
+        path = folder / 'heldout.json'
+        scored = read_json(path) if path.exists() else measure(trained, loader, dataset, specification, previous, current)
+        if scored['endpoint'] != trained:
+            raise ValueError('The G1-2e holdout endpoint differs from its checkpoint')
+        metrics = scored['views'][view]['metrics']
+        rows[arm] = dict(scored, **protection_gates(metrics, frozen),
+                         current_gain_vs_known_rank=metrics['current_ap50'] - base['current_ap50'])
+        pin(path, rows[arm])
+        if arm == singles[-1] and not any(row['tier1_checks']['current_ap50'] for row in rows.values()):
+            eligible = [name for name, row in rows.items() if row['current_gain_vs_known_rank'] >= .004
+                        and all(passed for key, passed in row['tier1_checks'].items() if key != 'current_ap50')]
+            eligible.sort(key=lambda name: rows[name]['current_gain_vs_known_rank'], reverse=True)
+            if len(eligible) >= 2:
+                best = set(eligible[:2])
+                combo = protection_arm(item for item in PROTECTIONS if protection_arm((item,)) in best)
+                queue.append(combo)
+    metrics_by_arm = {name: row['views'][view]['metrics'] for name, row in rows.items()}
+    tier1 = [name for name, row in rows.items() if all(row['tier1_checks'].values())]
+    tier2 = []
+    if not any(row['tier1_checks']['current_ap50'] for row in rows.values()):
+        tier2 = [name for name, row in rows.items() if all(row['tier2_checks'].values())] + ['g1_2d_known_rank']
+    metrics_by_arm['g1_2d_known_rank'] = base
+    winner = max(tier1 or tier2, default=None, key=lambda name: (metrics_by_arm[name]['current_ap50'],
+                 metrics_by_arm[name]['known_ap50'], -metrics_by_arm[name]['a_ose']))
+    pin(output / 'comparison.json', dict(registered, status='complete', rows=rows, combination=combo,
+        promotion_tier=1 if tier1 else 2 if tier2 else None, winner=winner, frozen_metrics=frozen,
+        g1_2d_known_rank=dict(metrics=base, **fallback)))
+    print(f'Completed G1-2e: {winner}', flush=True)
+
+
 def main():
     parser = ArgumentParser(description=__doc__)
-    parser.add_argument('mode', choices=('attribution', 'finetune'))
+    parser.add_argument('mode', choices=('attribution', 'finetune', 'g1-2e'))
     parser.add_argument('--output', required=True, type=Path)
     parser.add_argument('--preflight', action='store_true')
     args = parser.parse_args()
@@ -289,7 +419,7 @@ def main():
         identity = dict(commit=commit, protocol='m-owodb', task=2, formal=False,
                         control_sha256=CONTROL_SHA, validation_sha256=PAIRED_VALIDATION_SHA,
                         validation_images=384, author_test_evaluations=0)
-        run = attribution if args.mode == 'attribution' else finetune
+        run = {'attribution': attribution, 'finetune': finetune, 'g1-2e': finetune_protection}[args.mode]
         run(output, identity, registered_inputs(), args.preflight)
 
 
