@@ -1,4 +1,4 @@
-"""Train a matched full-20-class M Task 1 parent and calibrate its stage-0 GNN."""
+"""Train a full-20-class M Task 1 parent and calibrate its stage-0 GNN."""
 
 from argparse import ArgumentParser
 from collections import Counter
@@ -36,6 +36,7 @@ def training_args(plan, arm, output, device):
     args = get_args_parser().parse_args([
         '--owod-manifest', str(manifest), '--owod-stage', '0', '--owod-phase', 'increment',
         '--owod-recipe', 'ow-detr-paper', '--owod-screening', str(screen), '--owod-discovery',
+        '--instance-mode', plan.get('instance_mode', 'legacy'),
         '--discovery-scoring', 'focal', '--discovery-warmup', '1', '--backbone-weights', str(backbone),
         '--coco_path', str(image_root),
         '--device', device, '--output_dir', str(output / arm / 'increment'),
@@ -81,6 +82,9 @@ def preflight_arm(plan, arm, output):
     model, criterion, post = build(args)
     if not model.known_ids == criterion.known_ids == criterion.base.active_class_ids == post['bbox'].known_ids == known:
         raise ValueError('The initialized detector lost Task 1 category coverage')
+    if args.instance_mode == 'matched' and (args.discovery_version != 10
+            or model.instance_mode != 'matched' or not criterion.train_instance_projection):
+        raise ValueError('The matched Task 1 instance projection is missing or frozen')
     return dict(model_sha256=model_fingerprint(model), fit_sha256=file_sha256(Path(args.train_ann)),
                 holdout_sha256=file_sha256(Path(args.val_ann)), class_count=len(known))
 
@@ -97,6 +101,8 @@ def main():
     plan = read_json(verified(dict(path=cli.plan, sha256=cli.plan_sha256)))
     output = cli.output.resolve()
     budget = plan['budget']
+    if plan.get('instance_mode', 'legacy') not in ('legacy', 'matched'):
+        raise ValueError('Unexpected Task 1 parent instance mode')
     if ((plan['roadmap_id'], plan['protocol'], plan['task'], plan['formal'], plan['author_test_evaluations'])
             != ('G1-4a', 'm-owodb', 1, False, 0) or plan['arms'] != ARMS or len(plan['active_classes']) != 20
             or (budget['epochs'], budget['batch'], budget['seed']) != (4, 2, 42)

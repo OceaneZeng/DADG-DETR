@@ -1,9 +1,16 @@
 #!/usr/bin/env bash
 set -euo pipefail
 
-case "${1:?Choose G1-3a or G1-4a}" in
+mode=${1:?Choose G1-3a, G1-4a or G1-4a-matched}
+arm=${3:-}
+case "$mode" in
     G1-3a) run=s-task1-g1-3a-paired-novelty-20261208; window=s-t1-g1-3a; entry=run_s_task1_paired_novelty.py ;;
     G1-4a) run=m-task1-g1-4a-clean-parent-20261208; window=m-t1-g1-4a; entry=run_m_task1_clean_parent.py ;;
+    G1-4a-matched)
+        case "$arm" in control|novelty_only) ;; *) exit 2 ;; esac
+        run=m-task1-g1-4a-matched-${arm//_/-}-20261208
+        window=m-t1-g1-4a-${arm//_/-}
+        entry=run_m_task1_clean_parent.py ;;
     *) exit 2 ;;
 esac
 
@@ -24,6 +31,7 @@ test -z "$(git -C "$source" status --porcelain)"
 test "$(cat "$out/preflight-exit-code")" = 0
 test -s "$out/preflight.json"
 test ! -e "$out/comparison.json"
+if [[ "$mode" = G1-4a-matched ]]; then test ! -e "$out/$arm/endpoint.json"; fi
 sha=$(sha256sum "$out/input-plan.json" | cut -d ' ' -f1)
 tmux has-session -t '=zhy'
 exec 9>"$out/startup.lock"
@@ -32,7 +40,7 @@ if tmux list-windows -t '=zhy' -F '#{window_name}' | grep -Fxq "$window"; then e
 
 job=$(cat <<'BASH'
 set -euo pipefail
-repo=$1 out=$2 source=$3 python=$4 gpu=$5 commit=$6 sha=$7 entry=$8 mode=$9
+repo=$1 out=$2 source=$3 python=$4 gpu=$5 commit=$6 sha=$7 entry=$8 mode=$9 arm=${10}
 cd "$repo"
 exec >>"$out/console.log" 2>&1
 exec 8>"$out/heartbeat.lock"
@@ -96,6 +104,8 @@ awk -F', *' -v uuid="$gpu" '$1==uuid {found=1} END {exit found}' <<<"$apps"
 command=("$python" -B -u "$source/tools/owod/$entry" --plan "$out/input-plan.json" --plan-sha256 "$sha" --output "$out")
 if [[ "$mode" = G1-3a ]]; then
     "${command[@]}"
+elif [[ "$mode" = G1-4a-matched ]]; then
+    "${command[@]}" --arm "$arm"
 else
     "${command[@]}" --arm control
     "${command[@]}" --arm novelty_only
@@ -115,4 +125,4 @@ BASH
 )
 
 tmux new-window -d -P -F '#{pane_id} #{pane_pid}' -t '=zhy' -n "$window" /bin/bash -lc "$job" _ \
-    "$repo" "$out" "$source" "$python" "$gpu" "$commit" "$sha" "$entry" "$1"
+    "$repo" "$out" "$source" "$python" "$gpu" "$commit" "$sha" "$entry" "$mode" "$arm"
