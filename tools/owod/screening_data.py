@@ -174,12 +174,64 @@ def experiment_files(args, stage):
     fit = getattr(args, 'owod_fit_diagnostic', None)
     if fit and stage == 1:
         manifest, official = stage_files(Path(args.owod_manifest), stage)
-        _, files = m_task2_fit_files(manifest, official, *fit)
+        _, files = task2_fit_files(manifest, official, *fit)
         return manifest, files
     spec = getattr(args, 'owod_screening', '')
     if spec:
         return screening_files(Path(args.owod_manifest), Path(spec), stage)
     return stage_files(Path(args.owod_manifest), stage)
+
+
+def task2_fit_files(manifest, official, plan_path, plan_sha256):
+    if manifest['protocol'] == 'm-owodb':
+        return m_task2_fit_files(manifest, official, plan_path, plan_sha256)
+    if manifest['protocol'] != 's-owodb' or file_sha256(Path(plan_path)) != plan_sha256:
+        raise ValueError('Invalid registered S Task 2 fit plan')
+    plan = read_json(Path(plan_path))
+    seal_path = Path(plan['data_seal']['path'])
+    if file_sha256(seal_path) != plan['data_seal']['sha256']:
+        raise ValueError('The S Task 2 data seal has changed')
+    seal = read_json(seal_path)
+    contract = ('s-owodb', 2, False, 0)
+    for record in (plan, seal):
+        if tuple(record[key] for key in ('protocol', 'task', 'formal', 'author_test_evaluations')) != contract:
+            raise ValueError('Sealed fit is restricted to diagnostic S Task 2')
+    if plan['data_manifest'] != seal['data_manifest'] or plan['parent_screen'] != seal['parent_screen']:
+        raise ValueError('S Task 2 manifest or parent screen differs from the data seal')
+    previous, current = (stage['classes'] for stage in manifest['stages'][:2])
+    mask = {'visible_current': current[::2], 'hidden_current': current[1::2]}
+    if plan['training_class_mask'] != seal['training_class_mask'] or seal['training_class_mask'] != mask:
+        raise ValueError('The S diagnostic mask must follow the author class order')
+    overlaps = seal['holdout_overlaps']
+    if set(overlaps) != {'parent_training', 'parent_validation', 'increment', 'memory', 'author_test'} or any(
+            row['source_ids'] or row['byte_identical'] for row in overlaps.values()):
+        raise ValueError('S Task 2 holdout isolation is unverified')
+    files = {}
+    holdout = read_json(verified_fit_path(seal['files']['holdout']))
+    heldout = source_ids(holdout)
+    if (len(heldout) != len(holdout['images']) or len(heldout) != seal['files']['holdout']['images']
+            or heldout & set(manifest['evaluation']['image_source_ids'])):
+        raise ValueError('Invalid S Task 2 holdout identities')
+    for key, role, allowed in (('increment_train', 'increment', mask['visible_current']),
+                               ('train', 'balanced_finetune', previous + mask['visible_current'])):
+        record = seal['files'][role]
+        path = verified_fit_path(record)
+        data, original = read_json(path), read_json(official[key])
+        names = source_ids(data)
+        expected = subset(original, names, allowed)
+        expected['categories'] = [row for row in expected['categories'] if row['id'] in allowed]
+        if (len(names) != len(data['images']) or len(names) != record['images'] or names & heldout
+                or (key == 'train' and names != source_ids(original)) or data != expected):
+            raise ValueError(f'The sealed S class mask changed author records or lost isolation: {role}')
+        files[key] = path
+    return plan, files
+
+
+def verified_fit_path(record):
+    path = Path(record['path']).resolve()
+    if file_sha256(path) != record['sha256']:
+        raise ValueError(f'Sealed fit file has changed: {path}')
+    return path
 
 
 def m_task2_fit_files(manifest, official, plan_path, plan_sha256):

@@ -299,14 +299,30 @@ def configure_run(args):
     args.paper_comparable_protocol = True
     fit = getattr(args, 'owod_fit_diagnostic', None)
     if fit:
-        if (args.owod_stage != 1 or args.owod_screening or args.eval or not args.skip_eval
+        s_fit = manifest['protocol'] == 's-owodb'
+        if (args.owod_stage != 1 or bool(args.owod_screening) != s_fit or args.eval or not args.skip_eval
+                or getattr(args, 'screen_author_eval', False)
                 or not args.owod_discovery or args.instance_mode != 'matched'
                 or args.discovery_scoring != 'focal'):
-            raise ValueError('Fit-only control requires native M Task 2 training without inline scoring')
-        from tools.owod.screening_data import m_task2_fit_files
-        plan, fit_files = m_task2_fit_files(manifest, files, *fit)
+            raise ValueError('Fit-only control requires native Task 2 training without inline scoring')
+        from tools.owod.screening_data import task2_fit_files
+        plan, fit_files = task2_fit_files(manifest, files, *fit)
         if plan['data_manifest']['sha256'] != args.owod_manifest_sha256:
             raise ValueError('Fit-only control manifest differs from the plan')
+        if s_fit:
+            screen = Path(args.owod_screening).resolve()
+            registered_screen = plan['parent_screen']
+            if screen != Path(registered_screen['path']).resolve() or file_sha256(screen) != registered_screen['sha256']:
+                raise ValueError('S Task 2 fit requires the preceding matched parent screening plan')
+            args.owod_screening_sha256 = registered_screen['sha256']
+            current_distill = plan['adaptation']['current_distill_finetune']
+            if not isinstance(current_distill, bool) or current_distill != (plan['adaptation']['localization'] == 'decoder-bbox'):
+                raise ValueError('Invalid registered S Task 2 finetune protection')
+            current_distill = current_distill and phase == 'finetune'
+            if known_rank_coef != float(current_distill):
+                raise ValueError('S Task 2 ranking loss must follow the registered finetune protection')
+            if current_distill:
+                args.owod_fit_masked_finetune_protections = ['current_distill']
         optimization = plan['optimization']
         duration = optimization['increment' if phase == 'increment' else 'balanced_finetune']
         expected = (optimization['seed'], optimization['batch_per_gpu'], duration['rounds'],
@@ -358,7 +374,7 @@ def configure_run(args):
         if args.owod_phase == 'increment' and (
                 not args.pretrained or file_sha256(Path(args.pretrained)) != args.screen_branch_checkpoint_sha256):
             raise ValueError('Task 2 must initialize from the pinned common parent')
-    if getattr(args, 'owod_screening', ''):
+    if getattr(args, 'owod_screening', '') and not fit:
         from tools.owod.screening_data import screening_files
         from tools.owod.protocol import read_json
         _, screen_files = screening_files(Path(args.owod_manifest), Path(args.owod_screening), args.owod_stage)
@@ -528,7 +544,9 @@ def validate_checkpoint(args, checkpoint, resume=False):
                                ('screen_small_box_quality_rank', False),
                                ('screen_rank_feature_grad_scale', 1.),
                                ('screen_detach_rank_features', False)):
-            if field == 'discovery_known_rank_coef' and from_masked_finetune_parent:
+            if field == 'discovery_known_rank_coef' and (from_masked_finetune_parent or (
+                    masked_phase_transition and getattr(args, 'owod_protocol', None) == 's-owodb'
+                    and getattr(args, 'owod_fit_masked_finetune_protections', ()) == ['current_distill'])):
                 continue
             if getattr(saved, field, default) != getattr(args, field, default):
                 raise ValueError(f'Discovery checkpoint cannot change {field}')

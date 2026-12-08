@@ -1,10 +1,11 @@
 #!/usr/bin/env bash
 set -euo pipefail
 
-mode=${1:?Choose G1-3a, G1-4a or G1-4a-matched}
+mode=${1:?Choose G1-3a, G1-3b, G1-4a or G1-4a-matched}
 arm=${3:-}
 case "$mode" in
     G1-3a) run=s-task1-g1-3a-paired-novelty-20261208; window=s-t1-g1-3a; entry=run_s_task1_paired_novelty.py ;;
+    G1-3b) run=s-task2-g1-3b-masked-pair-20261208; window=s-t2-g1-3b; entry=run_s_task2_masked_pair.py ;;
     G1-4a) run=m-task1-g1-4a-clean-parent-20261208; window=m-t1-g1-4a; entry=run_m_task1_clean_parent.py ;;
     G1-4a-matched)
         case "$arm" in control|novelty_only) ;; *) exit 2 ;; esac
@@ -102,7 +103,7 @@ PY
 apps=$(nvidia-smi --query-compute-apps=gpu_uuid,pid --format=csv,noheader,nounits)
 awk -F', *' -v uuid="$gpu" '$1==uuid {found=1} END {exit found}' <<<"$apps"
 command=("$python" -B -u "$source/tools/owod/$entry" --plan "$out/input-plan.json" --plan-sha256 "$sha" --output "$out")
-if [[ "$mode" = G1-3a ]]; then
+if [[ "$mode" = G1-3a || "$mode" = G1-3b ]]; then
     "${command[@]}"
 elif [[ "$mode" = G1-4a-matched ]]; then
     "${command[@]}" --arm "$arm"
