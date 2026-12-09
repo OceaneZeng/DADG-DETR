@@ -98,6 +98,22 @@ def prepare(plan, cohort, fit_inputs, output):
     return plans, commands
 
 
+def gate_result(frozen, candidate, gate, *, check_competence):
+    delta = {key: value - frozen[key] for key, value in candidate.items()}
+    checks = {key: delta[key] >= minimum for key, minimum in gate.items() if key != 'wi'}
+    checks.update(wi=delta['wi'] <= gate['wi'], a_ose=delta['a_ose'] < 0)
+    direct = all(checks.values())
+    result = dict(delta=delta, checks=checks, passed=direct)
+    if check_competence:
+        tolerance = dict(current_ap50=delta['current_ap50'] >= .008, known_ap50=delta['known_ap50'] > .005,
+                         h_score=delta['h_score'] > 0, u_recall=delta['u_recall'] >= -.01, wi=checks['wi'])
+        competent = frozen['known_ap50'] >= .15
+        result.update(control_known_ap50_floor=.15, control_competent=competent, direct_pass=direct,
+                      tolerance_checks=tolerance, tolerance_pass=all(tolerance.values()),
+                      passed=competent and (direct or all(tolerance.values())))
+    return result
+
+
 def main():
     parser = ArgumentParser(description=__doc__)
     parser.add_argument('--plan', type=Path, required=True)
@@ -182,21 +198,8 @@ def main():
                     rows[arm] = report
         view = identity['selection_view']
         frozen = rows[FROZEN]['views'][view]['metrics']
-        delta = {key: value - frozen[key] for key, value in rows[CANDIDATE]['views'][view]['metrics'].items()}
-        checks = {key: delta[key] >= minimum for key, minimum in gate.items() if key != 'wi'}
-        checks.update(wi=delta['wi'] <= gate['wi'], a_ose=delta['a_ose'] < 0)
-        comparison = dict(identity, status='complete', rows=rows, delta=delta,
-                          checks=checks, passed=all(checks.values()))
-        if g1_4c:
-            tolerance = dict(current_ap50=delta['current_ap50'] >= .008, known_ap50=delta['known_ap50'] > .005,
-                             h_score=delta['h_score'] > 0, u_recall=delta['u_recall'] >= -.01,
-                             wi=checks['wi'])
-            competent = frozen['known_ap50'] >= .15
-            comparison.update(control_known_ap50_floor=.15, control_competent=competent,
-                              direct_pass=all(checks.values()), tolerance_checks=tolerance,
-                              tolerance_pass=all(tolerance.values()),
-                              passed=competent and (all(checks.values()) or all(tolerance.values())))
-        pin(output / 'comparison.json', comparison)
+        result = gate_result(frozen, rows[CANDIDATE]['views'][view]['metrics'], gate, check_competence=g1_4c)
+        pin(output / 'comparison.json', dict(identity, status='complete', rows=rows, **result))
 
 
 if __name__ == '__main__':

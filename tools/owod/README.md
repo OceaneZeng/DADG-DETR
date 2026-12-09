@@ -60,3 +60,37 @@ paired diagnostic for the current idea. Both preserve previous outputs.
 `run_benchmark.py --method graph-adapter` runs persistent class adapters with
 GNN risk gates, including calibration on completed tasks. See
 [method configuration and limits](../../docs/graph-routed-adaptation.md).
+
+### G1-4c Task 2 known-rank ablation
+
+`run_m_task2_g1_4c_rank_ablation.py` reuses the completed same-parent Task 2
+increment and the archived four-epoch balanced-finetune command. The new input
+plan pins the same-parent `input-plan.json` and `comparison.json` as
+`same_parent_plan` and `same_parent_comparison`. `candidate_increment` supplies
+the checkpoint and its completion marker. Each record contains a path and its
+SHA-256. Use `known_rank_coef` of `0.25` or `0.0`, with a separate output
+directory per value. The archived candidate at `1.0` and `frozen` supply the
+references. The report includes both scoring views, changes in metrics and slot
+counts versus `1.0`, and the original G1-4c checks versus `frozen`.
+
+From the Linux repository root in the `tree-detr` environment, use the pinned
+diagnostic Git checkout and its matching `refs/owod/diagnostics/<run-id>`.
+Supply the input plan in the run directory on the server and use the verified
+shared CUDA extension. Use these commands for the `0.25` arm.
+
+```bash
+run=m-task2-g1-4c-rank-025-20261209
+out="$PWD/output/dual-protocol-reactivation-20261201/$run"
+sha=$(sha256sum "$out/input-plan.json" | cut -d ' ' -f1)
+PYTHONPATH="$out/source:$PWD" CUDA_VISIBLE_DEVICES='' python -B \
+  "$out/source/tools/owod/run_m_task2_g1_4c_rank_ablation.py" \
+  --plan "$out/input-plan.json" --plan-sha256 "$sha" --output "$out" --preflight \
+  >"$out/preflight.log" 2>&1
+printf '%s\n' "$?" >"$out/preflight-exit-code"
+bash "$out/source/tools/owod/run_g1_task1_pair.sh" G1-4c-rank "$GPU_UUID" rank-025
+tail -F "$out/console.log"
+```
+
+Set `GPU_UUID` to the verified idle RTX 3090 UUID before launch. For the `0.0`
+arm, use `rank-0` in the run name and launcher argument. The result is written
+to `comparison.json` in the corresponding run directory.

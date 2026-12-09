@@ -64,7 +64,12 @@ def fit_masked_finetune_source(args, plan):
     original_lr = original_duration['lr']
     rank = source['known_rank_coef']
     protections = source.get('protections')
-    if protections is None:
+    valid_rank = rank in (0., 1.)
+    if original['adaptation'].get('current_distill_finetune') is True:
+        valid_rank = (original['protocol'] == 'm-owodb' and 'parent_screen' in original
+                      and protections is None and 0. <= rank < 1.)
+        valid_schedule = duration == original_duration
+    elif protections is None:
         baseline['optimization']['balanced_finetune'] = dict(duration, lr=original_lr)
         valid_schedule = (duration['lr'] in (original_lr, original_lr / 2)
                           and (rank or duration['lr'] != original_lr))
@@ -85,7 +90,7 @@ def fit_masked_finetune_source(args, plan):
     if (baseline != original or not original.get('training_class_mask')
             or original['adaptation']['localization'] != 'decoder-bbox'
             or original['adaptation']['duplicate_novelty_iou'] is not None
-            or rank not in (0., 1.) or args.discovery_known_rank_coef != rank
+            or not valid_rank or args.discovery_known_rank_coef != rank
             or not valid_schedule
             or not args.pretrained or file_sha256(Path(args.pretrained)) != source['checkpoint_sha256']):
         raise ValueError('Masked finetune branch changed its parent or a setting outside the registered comparison')
@@ -323,7 +328,10 @@ def configure_run(args):
             if not isinstance(current_distill, bool) or current_distill != (plan['adaptation']['localization'] == 'decoder-bbox'):
                 raise ValueError('Invalid registered Task 2 finetune protection')
             current_distill = current_distill and phase == 'finetune'
-            if known_rank_coef != float(current_distill):
+            expected_rank = float(current_distill)
+            if current_distill and 'masked_finetune_branch' in plan:
+                expected_rank = plan['masked_finetune_branch']['known_rank_coef']
+            if known_rank_coef != expected_rank:
                 raise ValueError('Task 2 ranking loss must follow the registered finetune protection')
             if current_distill:
                 args.owod_fit_masked_finetune_protections = ['current_distill']
