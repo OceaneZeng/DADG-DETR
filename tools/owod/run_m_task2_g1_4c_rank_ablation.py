@@ -1,4 +1,4 @@
-"""Rerun one G1-4c balanced finetune with only the known-rank weight changed."""
+"""Run a fixed G1-4c balanced-finetune loss-weight comparison."""
 
 from argparse import ArgumentParser
 import os
@@ -39,6 +39,8 @@ def finetune_command(plan, comparison, output):
         raise ValueError('Expected the completed same-parent candidate increment checkpoint')
     branch = dict(original_plan, masked_finetune_branch=dict(plan=original['path'], plan_sha256=original['sha256'],
                   checkpoint_sha256=plan['candidate_increment']['checkpoint']['sha256'], known_rank_coef=rank))
+    if plan.get('current_positive_weight', 1.) == 2.:
+        branch['masked_finetune_branch']['current_positive_weight'] = 2.
     branch_path = output / 'plan.json'
     pin(branch_path, branch)
     command[fit:fit + 2] = [str(branch_path), file_sha256(branch_path)]
@@ -46,6 +48,15 @@ def finetune_command(plan, comparison, output):
     for flag, path in (('--output_dir', output / 'finetune'), ('--instance-cache', output / 'retrieval')):
         command[command.index(flag) + 1] = str(path)
     return command
+
+
+def comparison_delta(tested, reference):
+    delta = {}
+    for name, row in tested['views'].items():
+        old = reference['views'][name]
+        delta[name] = {key: row[key] - old[key] for key in ('previous_slots', 'current_slots', 'unknown_slots')}
+        delta[name].update({key: value - old['metrics'][key] for key, value in row['metrics'].items()})
+    return delta
 
 
 def main():
@@ -73,6 +84,16 @@ def main():
     manifest = read_json(manifest_path)
     current = cohort['training_class_mask']['visible_current']
     view = 'native_representative_refill'
+    positive_weight = plan.get('current_positive_weight', 1.)
+    rank_zero = None
+    if positive_weight == 2. and plan['known_rank_coef'] == 0.:
+        rank_zero = read_json(verified_fit_path(plan['rank_zero_comparison']))
+        if (rank_zero['known_rank_coef'], rank_zero['status'], rank_zero['holdout'], rank_zero['candidate_increment'],
+                rank_zero['reference_comparison'], rank_zero.get('current_positive_weight', 1.)) != (
+                0., 'complete', holdout, plan['candidate_increment'], plan['same_parent_comparison'], 1.):
+            raise ValueError('The Current-positive arm requires the fixed rank-zero reference')
+    elif positive_weight != 1.:
+        raise ValueError('Expected Current positive weight 2.0 on rank zero')
     output = args.output.resolve()
     if args.plan.resolve().parent != output or output == Path(plan['same_parent_plan']['path']).resolve().parent:
         raise ValueError('Use a separate output directory with its own input plan')
@@ -85,13 +106,16 @@ def main():
                         author_test_evaluations=0, selection_view=view, holdout=holdout,
                         known_rank_coef=plan['known_rank_coef'], candidate_increment=plan['candidate_increment'],
                         reference_comparison=plan['same_parent_comparison'], command=command)
+        if rank_zero is not None:
+            identity.update(current_positive_weight=positive_weight, rank_zero_comparison=plan['rank_zero_comparison'])
         preflight = output / 'preflight.json'
         if args.preflight:
             fit = get_args_parser().parse_args(command)
             configure_run(fit)
             validate_checkpoint(fit, load_local_checkpoint(fit.pretrained))
-            if fit.distill_old_class_ids != current:
-                raise ValueError('Current distillation targets changed')
+            if (fit.distill_old_class_ids != current
+                    or fit.owod_fit_double_current_positives != (positive_weight == 2.)):
+                raise ValueError('Current distillation targets or positive weighting changed')
             pin(preflight, identity)
             return
         if read_json(preflight) != identity:
@@ -116,18 +140,14 @@ def main():
         pin(scored, tested)
         frozen = comparison['rows'][FROZEN]
         rank_one = comparison['rows'][CANDIDATE]
-        delta_vs_rank_one = {}
-        for name, row in tested['views'].items():
-            reference = rank_one['views'][name]
-            delta_vs_rank_one[name] = {key: row[key] - reference[key]
-                                      for key in ('previous_slots', 'current_slots', 'unknown_slots')}
-            delta_vs_rank_one[name].update({key: value - reference['metrics'][key]
-                                            for key, value in row['metrics'].items()})
         gate = gate_result(frozen['views'][view]['metrics'], tested['views'][view]['metrics'],
                            GATES['m-owodb'], check_competence=True)
         rows = {FROZEN: frozen, 'known_rank_1': rank_one, CANDIDATE: tested}
-        pin(output / 'comparison.json', dict(identity, status='complete', rows=rows,
-                                              delta_vs_rank_one=delta_vs_rank_one, **gate))
+        result = dict(identity, status='complete', rows=rows, delta_vs_rank_one=comparison_delta(tested, rank_one), **gate)
+        if rank_zero is not None:
+            rows['known_rank_0'] = rank_zero['rows'][CANDIDATE]
+            result['delta_vs_rank_zero'] = comparison_delta(tested, rows['known_rank_0'])
+        pin(output / 'comparison.json', result)
 
 
 if __name__ == '__main__':

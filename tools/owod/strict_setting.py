@@ -64,6 +64,7 @@ def fit_masked_finetune_source(args, plan):
     original_lr = original_duration['lr']
     rank = source['known_rank_coef']
     protections = source.get('protections')
+    current_positive_weight = source.get('current_positive_weight', 1.)
     valid_rank = rank in (0., 1.)
     if original['adaptation'].get('current_distill_finetune') is True:
         valid_rank = (original['protocol'] == 'm-owodb' and 'parent_screen' in original
@@ -87,6 +88,11 @@ def fit_masked_finetune_source(args, plan):
                           and duration == expected_duration
                           and args.decoder_bbox_lr_mult == (0.1 if 'protected_decoder' in protections else 1.))
         baseline['optimization']['balanced_finetune'] = original_duration
+    double_current = current_positive_weight == 2.
+    if (current_positive_weight != 1. and not (double_current and rank == 0.
+            and original['protocol'] == 'm-owodb' and 'parent_screen' in original
+            and original['adaptation'].get('current_distill_finetune') is True and protections is None)):
+        raise ValueError('Expected the registered rank-zero Current-positive finetune arm')
     if (baseline != original or not original.get('training_class_mask')
             or original['adaptation']['localization'] != 'decoder-bbox'
             or original['adaptation']['duplicate_novelty_iou'] is not None
@@ -96,6 +102,7 @@ def fit_masked_finetune_source(args, plan):
         raise ValueError('Masked finetune branch changed its parent or a setting outside the registered comparison')
     if protections is not None:
         args.owod_fit_masked_finetune_protections = protections
+    args.owod_fit_double_current_positives = double_current
     return source['plan_sha256'], original['optimization']['increment']['rounds'] - 1
 
 
@@ -477,8 +484,9 @@ def validate_checkpoint(args, checkpoint, resume=False):
             raise ValueError('Cannot change Task 2 refill same-class overlap on resume')
         if getattr(saved, 'screen_tail_positive_ids', None) != getattr(args, 'screen_tail_positive_ids', None):
             raise ValueError('Cannot change the weighted increment class set on resume')
-        if getattr(saved, 'screen_double_current_positives', False) != getattr(args, 'screen_double_current_positives', False):
-            raise ValueError('Cannot change matched new-class focal weighting on resume')
+        for field in ('screen_double_current_positives', 'owod_fit_double_current_positives'):
+            if getattr(saved, field, False) != getattr(args, field, False):
+                raise ValueError('Cannot change matched new-class focal weighting on resume')
         if getattr(saved, 'screen_double_old_box_loss', False) != getattr(args, 'screen_double_old_box_loss', False):
             raise ValueError('Cannot change matched old-box weighting on resume')
         if getattr(saved, 'screen_double_previous_hard_negatives', False) != getattr(args, 'screen_double_previous_hard_negatives', False):

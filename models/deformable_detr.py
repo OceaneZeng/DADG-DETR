@@ -644,7 +644,7 @@ def build(args):
     if getattr(args, 'screen_double_previous_hard_negatives', False):
         criterion.enable_previous_hard_negatives(args.owod_previous_class_ids)
     positive_ids = getattr(args, 'screen_tail_positive_ids', None)
-    if getattr(args, 'screen_double_current_positives', False):
+    if getattr(args, 'screen_double_current_positives', False) or getattr(args, 'owod_fit_double_current_positives', False):
         positive_ids = args.owod_current_class_ids
     if positive_ids:
         criterion.double_positive_columns = torch.isin(torch.tensor(criterion.active_class_ids),
