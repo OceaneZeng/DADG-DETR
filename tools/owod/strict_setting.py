@@ -354,6 +354,14 @@ def configure_run(args):
             raise ValueError('Fit-only control requires the registered Task 1 checkpoint and GNN')
         adaptation = plan.get('adaptation')
         mask = plan.get('training_class_mask')
+        increment_giou_weight = plan.get('increment_current_low_iou_giou_weight')
+        if increment_giou_weight is not None and not (
+                increment_giou_weight == 2. and manifest['protocol'] == 'm-owodb' and screened_fit
+                and mask and localization == 'decoder-bbox' and not args.two_stage and not args.teacher_completion
+                and not getattr(args, 'screen_double_old_box_loss', False)
+                and not getattr(args, 'screen_double_current_low_iou_boxes', False)):
+            raise ValueError('Matched Current GIoU weighting requires the registered M Task 2 fit')
+        args.owod_fit_double_increment_current_giou = increment_giou_weight == 2. and phase == 'increment'
         coefficient = adaptation['distill_class_coef'] if adaptation else None
         if mask is not None:
             args.owod_current_class_ids = mask['visible_current']

@@ -25,7 +25,7 @@ from util.box_ops import box_cxcywh_to_xyxy
 
 
 @torch.inference_mode()
-def trace(checkpoint, dataset, loader, spec, previous, current, reference, localized_targets=None):
+def trace(checkpoint, dataset, loader, spec, previous, current, reference=None, localized_targets=None):
     device = torch.device('cuda:0')
     known = previous + current
     model, _ = load_detector(None, checkpoint, device)
@@ -78,17 +78,17 @@ def trace(checkpoint, dataset, loader, spec, previous, current, reference, local
         metrics = evaluate_author_benchmark(rows, dataset.coco, known, previous, current, spec,
                                             include_current_stats=True)
         current_stats = metrics.pop('current_class_stats')
-        baseline = reference['views'][name]
-        if (metrics.keys() != baseline['metrics'].keys()
-                or any(not math.isclose(value, baseline['metrics'][key], rel_tol=1e-12, abs_tol=1e-12)
-                       for key, value in metrics.items())):
-            raise ValueError(f'{name} metrics differ from the archived reference')
         slots = Counter(label for row in rows.values() for label in row['labels'].tolist())
         slot_counts = dict(current_slots=sum(slots[label] for label in current),
                            previous_slots=sum(slots[label] for label in previous), unknown_slots=slots[91])
-        current_slots = slot_counts['current_slots']
-        if any(count != baseline[key] for key, count in slot_counts.items()):
-            raise ValueError(f'{name} slot counts differ from the archived reference')
+        if reference is not None:
+            baseline = reference['views'][name]
+            if (metrics.keys() != baseline['metrics'].keys()
+                    or any(not math.isclose(value, baseline['metrics'][key], rel_tol=1e-12, abs_tol=1e-12)
+                           for key, value in metrics.items())):
+                raise ValueError(f'{name} metrics differ from the archived reference')
+            if any(count != baseline[key] for key, count in slot_counts.items()):
+                raise ValueError(f'{name} slot counts differ from the archived reference')
         if sum(row['gt'] for row in current_stats.values()) != sum(v['ground_truth'] for v in coverage.values()):
             raise ValueError(f'{name} Current counts differ from the annotations')
         counts = Counter(tp=0, duplicate=0, other_released_class=0, partial_same_class=0,
@@ -101,10 +101,10 @@ def trace(checkpoint, dataset, loader, spec, previous, current, reference, local
             unknown = fp['unresolved_unknown_overlap']
             counts['unresolved_unknown_overlap'] += unknown
             counts['unresolved_low_or_no_overlap'] += fp['families']['unresolved']['fp'] - unknown
-        counts['ignored'] = current_slots - sum(counts.values())
+        counts['ignored'] = slot_counts['current_slots'] - sum(counts.values())
         if counts['ignored'] < 0:
             raise ValueError('Current predictions were counted more than once')
-        views[name] = dict(metrics=metrics, current_slots=current_slots, outcomes=counts, classes=current_stats)
+        views[name] = dict(metrics=metrics, outcomes=counts, classes=current_stats, **slot_counts)
     return dict(views=views, coverage=coverage, total_coverage=sum(coverage.values(), Counter()))
 
 

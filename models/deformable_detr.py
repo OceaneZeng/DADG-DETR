@@ -258,6 +258,7 @@ class SetCriterion(nn.Module):
         self.final_known_iou_quality = False
         self.register_buffer('double_weight_box_ids', None, persistent=False)
         self.register_buffer('current_low_iou_box_ids', None, persistent=False)
+        self.current_low_iou_giou_only = False
         self.register_buffer('double_positive_columns', None, persistent=False)
         self.register_buffer('previous_hard_negative_ids', None, persistent=False)
         self.register_buffer('previous_hard_negative_columns', None, persistent=False)
@@ -359,7 +360,7 @@ class SetCriterion(nn.Module):
         losses = {'cardinality_error': card_err}
         return losses
 
-    def loss_boxes(self, outputs, targets, indices, num_boxes):
+    def loss_boxes(self, outputs, targets, indices, num_boxes, final_decoder=False):
         """Compute the losses related to the bounding boxes, the L1 regression loss and the GIoU loss
            targets dicts must contain the key "boxes" containing a tensor of dim [nb_target_boxes, 4]
            The target boxes are expected in format (center_x, center_y, h, w), normalized by the image size.
@@ -375,12 +376,14 @@ class SetCriterion(nn.Module):
         src_xyxy = box_ops.box_cxcywh_to_xyxy(src_boxes)
         target_xyxy = box_ops.box_cxcywh_to_xyxy(target_boxes)
         loss_giou = 1 - torch.diag(box_ops.generalized_box_iou(src_xyxy, target_xyxy))
-        if self.training and self.current_low_iou_box_ids is not None:
+        if (self.training and self.current_low_iou_box_ids is not None
+                and (final_decoder or not self.current_low_iou_giou_only)):
             labels = torch.cat([t['labels'][i] for t, (_, i) in zip(targets, indices)])
             matched_iou = box_ops.box_iou(src_xyxy.detach(), target_xyxy)[0].diag()
             weighted = torch.isin(labels, self.current_low_iou_box_ids) & (matched_iou <= 0.5)
             weights = 1 + weighted.to(loss_bbox.dtype)
-            loss_bbox = loss_bbox * weights[:, None]
+            if not self.current_low_iou_giou_only:
+                loss_bbox = loss_bbox * weights[:, None]
             loss_giou = loss_giou * weights
             losses['current_low_iou_box_matches'] = weighted.sum().to(loss_bbox.dtype)
         elif self.training and self.double_weight_box_ids is not None:
@@ -471,7 +474,7 @@ class SetCriterion(nn.Module):
         # Compute all the requested losses
         losses = {}
         for loss in self.losses:
-            kwargs = {'final_decoder': True} if loss == 'labels' else {}
+            kwargs = {'final_decoder': True} if loss in ('labels', 'boxes') else {}
             losses.update(self.get_loss(loss, outputs, targets, indices, num_boxes, **kwargs))
 
         # In case of auxiliary losses, we repeat this process with the output of each intermediate layer.
@@ -641,6 +644,9 @@ def build(args):
         criterion.double_weight_box_ids = torch.tensor(args.owod_previous_class_ids, dtype=torch.long)
     if getattr(args, 'screen_double_current_low_iou_boxes', False):
         criterion.current_low_iou_box_ids = torch.tensor(args.owod_current_class_ids, dtype=torch.long)
+    if getattr(args, 'owod_fit_double_increment_current_giou', False):
+        criterion.current_low_iou_box_ids = torch.tensor(args.owod_current_class_ids, dtype=torch.long)
+        criterion.current_low_iou_giou_only = True
     if getattr(args, 'screen_double_previous_hard_negatives', False):
         criterion.enable_previous_hard_negatives(args.owod_previous_class_ids)
     positive_ids = getattr(args, 'screen_tail_positive_ids', None)
