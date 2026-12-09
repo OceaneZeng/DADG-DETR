@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 set -euo pipefail
 
-mode=${1:?Choose G1-3a, G1-3b, G1-4a, G1-4a-matched, G1-4b or G1-4c}
+mode=${1:?Choose G1-3a, G1-3b, G1-4a, G1-4a-matched, G1-4b, G1-4c or G1-4c-task2}
 arm=${3:-}
 single_parent_arm=false
 case "$mode" in
@@ -21,6 +21,11 @@ case "$mode" in
         window=m-t1-g1-4c-${arm//_/-}
         single_parent_arm=true
         entry=run_m_task1_clean_parent.py ;;
+    G1-4c-task2)
+        case "$arm" in same-parent|paired-parents) ;; *) exit 2 ;; esac
+        run=m-task2-g1-4c-$arm-20261209
+        window=m-t2-g1-4c-$arm
+        entry=run_task2_masked_pair.py ;;
     *) exit 2 ;;
 esac
 
@@ -112,7 +117,7 @@ PY
 apps=$(nvidia-smi --query-compute-apps=gpu_uuid,pid --format=csv,noheader,nounits)
 awk -F', *' -v uuid="$gpu" '$1==uuid {found=1} END {exit found}' <<<"$apps"
 command=("$python" -B -u "$source/tools/owod/$entry" --plan "$out/input-plan.json" --plan-sha256 "$sha" --output "$out")
-if [[ "$mode" = G1-3a || "$mode" = G1-3b || "$mode" = G1-4b ]]; then
+if [[ "$mode" = G1-3a || "$mode" = G1-3b || "$mode" = G1-4b || "$mode" = G1-4c-task2 ]]; then
     "${command[@]}"
 elif "$single_parent_arm"; then
     "${command[@]}" --arm "$arm"

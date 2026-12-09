@@ -108,10 +108,16 @@ def main():
     plan = read_json(verified_fit_path({'path': args.plan, 'sha256': args.plan_sha256}))
     if plan['recipe'] != CANDIDATE or plan['formal'] or plan['protocol'] not in GATES:
         raise ValueError('Expected the registered Task 2 G1-2e selection')
-    if plan['protocol'] == 'm-owodb' and any(
-            plan['parents'][FROZEN][key]['sha256'] == plan['parents'][CANDIDATE][key]['sha256']
-            for key in ('checkpoint', 'gnn')):
-        raise ValueError('M Task 2 requires both distinct Task 1 parents and their own GNNs')
+    g1_4c = plan.get('roadmap_id') == 'G1-4c'
+    design = plan.get('comparison_design', 'paired_parents')
+    if g1_4c and (plan['protocol'] != 'm-owodb' or design not in ('same_parent', 'paired_parents')):
+        raise ValueError('Expected a registered M G1-4c parent comparison')
+    if plan['protocol'] == 'm-owodb':
+        shared_parent = g1_4c and design == 'same_parent'
+        for key in ('checkpoint', 'gnn'):
+            equal = plan['parents'][FROZEN][key]['sha256'] == plan['parents'][CANDIDATE][key]['sha256']
+            if equal != shared_parent:
+                raise ValueError(f'Task 2 {key} does not match the registered parent comparison')
     extension = Path(MSDA.__file__).resolve()
     if extension.parent != Path.cwd() or file_sha256(extension) != EXTENSION_SHA:
         raise ValueError('Use the verified extension in the shared repository root')
@@ -128,6 +134,8 @@ def main():
         identity = dict(commit=commit, plan_sha256=args.plan_sha256, author_test_evaluations=0, formal=False,
                         protocol=plan['protocol'], task=2, commands=commands, arm_plans=plans, gate=gate,
                         selection_view='native_representative_refill')
+        if g1_4c:
+            identity.update(roadmap_id='G1-4c', comparison_design=design)
         preflight = output / 'preflight.json'
         previous = manifest['stages'][0]['classes']
         current = cohort['training_class_mask']['visible_current']
@@ -177,8 +185,18 @@ def main():
         delta = {key: value - frozen[key] for key, value in rows[CANDIDATE]['views'][view]['metrics'].items()}
         checks = {key: delta[key] >= minimum for key, minimum in gate.items() if key != 'wi'}
         checks.update(wi=delta['wi'] <= gate['wi'], a_ose=delta['a_ose'] < 0)
-        pin(output / 'comparison.json', dict(identity, status='complete', rows=rows, delta=delta,
-                                             checks=checks, passed=all(checks.values())))
+        comparison = dict(identity, status='complete', rows=rows, delta=delta,
+                          checks=checks, passed=all(checks.values()))
+        if g1_4c:
+            tolerance = dict(current_ap50=delta['current_ap50'] >= .008, known_ap50=delta['known_ap50'] > .005,
+                             h_score=delta['h_score'] > 0, u_recall=delta['u_recall'] >= -.01,
+                             wi=checks['wi'])
+            competent = frozen['known_ap50'] >= .15
+            comparison.update(control_known_ap50_floor=.15, control_competent=competent,
+                              direct_pass=all(checks.values()), tolerance_checks=tolerance,
+                              tolerance_pass=all(tolerance.values()),
+                              passed=competent and (all(checks.values()) or all(tolerance.values())))
+        pin(output / 'comparison.json', comparison)
 
 
 if __name__ == '__main__':
