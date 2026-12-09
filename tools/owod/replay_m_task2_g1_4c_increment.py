@@ -1,4 +1,4 @@
-"""Score the archived G1-4c same-parent increments once on the locked holdout."""
+"""Score fixed G1-4c checkpoints once on the locked Task 2 holdout."""
 
 from argparse import ArgumentParser
 import os
@@ -8,12 +8,30 @@ import subprocess
 from filelock import FileLock
 import torch
 
+from main import load_local_checkpoint
 from models.ops.functions.ms_deform_attn_func import MSDA
 from tools.owod.diagnose_learning import make_loader
 from tools.owod.protocol import file_sha256, read_json, resolve_image_root
 from tools.owod.run_m_task2_decoder_distill import EXTENSION_SHA, pin
 from tools.owod.run_task2_masked_pair import CANDIDATE, FROZEN, measure, registered_cohort
 from tools.owod.screening_data import verified_fit_path
+
+
+def rank_zero_round3(plan):
+    reference = Path(verified_fit_path(plan['rank_zero_comparison']))
+    report = read_json(reference)
+    checkpoint = verified_fit_path(plan['checkpoint'])
+    if ((report['status'], report['known_rank_coef'], report['plan_sha256'])
+            != ('complete', 0., plan['rank_zero_plan_sha256'])
+            or checkpoint != reference.parent / 'finetune' / 'checkpoint0002.pth'):
+        raise ValueError('Expected the archived rank-zero third-round checkpoint')
+    saved = load_local_checkpoint(checkpoint)
+    cfg = saved['args']
+    source = report['command'].index('--owod-fit-diagnostic') + 2
+    if (saved['epoch'], cfg.owod_phase, cfg.owod_stage, cfg.discovery_known_rank_coef,
+            cfg.skip_eval, cfg.owod_fit_diagnostic_sha256) != (2, 'finetune', 1, 0., True, report['command'][source]):
+        raise ValueError('The checkpoint is from a different finetune arm or round')
+    return dict(checkpoint=str(checkpoint), sha256=plan['checkpoint']['sha256'], epoch=2), report['rows'][CANDIDATE]
 
 
 def main():
@@ -29,8 +47,11 @@ def main():
     if (original['roadmap_id'], original['protocol'], original['comparison_design'], original['formal'],
             original['author_test_evaluations']) != ('G1-4c', 'm-owodb', 'same_parent', False, 0):
         raise ValueError('Expected the archived same-parent G1-4c plan')
-    if (plan['optimizer_updates'], plan['author_test_evaluations'], plan['expected_forwards']) != (0, 0, 768):
-        raise ValueError('This replay allows two fixed increment checkpoints on 384 images')
+    mode = plan.get('replay_mode', 'same_parent_increments')
+    passes = {'same_parent_increments': 2, 'rank_zero_round3': 1}.get(mode)
+    if passes is None or (plan['optimizer_updates'], plan['author_test_evaluations'],
+                          plan['expected_forwards']) != (0, 0, passes * 384):
+        raise ValueError('Use the fixed replay budget on 384 images')
     extension = Path(MSDA.__file__).resolve()
     if extension.parent != Path.cwd() or file_sha256(extension) != EXTENSION_SHA:
         raise ValueError('Use the verified CUDA extension in the shared repository root')
@@ -42,18 +63,21 @@ def main():
     previous = manifest['stages'][0]['classes']
     current = cohort['training_class_mask']['visible_current']
     endpoints = {}
-    for arm in (FROZEN, CANDIDATE):
-        phase = plan['increments'][arm]
-        checkpoint = verified_fit_path(phase['checkpoint'])
-        marker = verified_fit_path(phase['completion'])
-        if checkpoint.parent != marker.parent or read_json(marker)['last_epoch'] != 9:
-            raise ValueError(f'{arm} must be the fixed Task 2 increment endpoint')
-        endpoints[arm] = dict(checkpoint=str(checkpoint), sha256=phase['checkpoint']['sha256'], epoch=9)
+    if mode == 'rank_zero_round3':
+        endpoints[mode], rank_zero_final = rank_zero_round3(plan)
+    else:
+        for arm in (FROZEN, CANDIDATE):
+            phase = plan['increments'][arm]
+            checkpoint = verified_fit_path(phase['checkpoint'])
+            marker = verified_fit_path(phase['completion'])
+            if checkpoint.parent != marker.parent or read_json(marker)['last_epoch'] != 9:
+                raise ValueError(f'{arm} must be the fixed Task 2 increment endpoint')
+            endpoints[arm] = dict(checkpoint=str(checkpoint), sha256=phase['checkpoint']['sha256'], epoch=9)
     commit = subprocess.check_output(['git', '-C', str(Path(__file__).resolve().parents[2]),
                                       'rev-parse', 'HEAD'], text=True).strip()
     identity = dict(commit=commit, plan_sha256=args.plan_sha256, protocol='m-owodb', task=2, formal=False,
                     optimizer_updates=0, author_test_evaluations=0, holdout=holdout, endpoints=endpoints,
-                    selection_view='native_representative_refill')
+                    selection_view='native_representative_refill', replay_mode=mode)
 
     output = args.output.resolve()
     output.mkdir(parents=True, exist_ok=True)
@@ -76,16 +100,18 @@ def main():
                              image_source_ids=[row['owod_source_id'] for row in read_json(panel)['images']])
         rows = {}
         for arm, endpoint in endpoints.items():
-            print(f'Evaluating archived {arm}/increment', flush=True)
+            print(f'Evaluating archived {arm} at epoch {endpoint["epoch"]}', flush=True)
             rows[arm] = measure(endpoint, loader, dataset, specification, previous, current)
             torch.cuda.empty_cache()
-        delta = {}
-        for view in rows[FROZEN]['views']:
-            control = rows[FROZEN]['views'][view]['metrics']
-            tested = rows[CANDIDATE]['views'][view]['metrics']
-            delta[view] = {key: value - control[key] for key, value in tested.items()}
-        pin(output / 'comparison.json', dict(identity, status='complete', forwards=2 * len(dataset),
-                                             rows=rows, increment_delta=delta))
+        if mode == 'rank_zero_round3':
+            comparison_key, control, tested = 'delta_vs_rank_zero_final', rank_zero_final, rows[mode]
+        else:
+            comparison_key, control, tested = 'increment_delta', rows[FROZEN], rows[CANDIDATE]
+        delta = {view: {key: value - control['views'][view]['metrics'][key]
+                        for key, value in row['metrics'].items()}
+                 for view, row in tested['views'].items()}
+        pin(output / 'comparison.json', dict(identity, status='complete', forwards=passes * len(dataset),
+                                             rows=rows, **{comparison_key: delta}))
 
 
 if __name__ == '__main__':
