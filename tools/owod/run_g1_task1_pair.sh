@@ -1,8 +1,9 @@
 #!/usr/bin/env bash
 set -euo pipefail
 
-mode=${1:?Choose G1-3a, G1-3b, G1-4a, G1-4a-matched or G1-4b}
+mode=${1:?Choose G1-3a, G1-3b, G1-4a, G1-4a-matched, G1-4b or G1-4c}
 arm=${3:-}
+single_parent_arm=false
 case "$mode" in
     G1-3a) run=s-task1-g1-3a-paired-novelty-20261208; window=s-t1-g1-3a; entry=run_s_task1_paired_novelty.py ;;
     G1-3b) run=s-task2-g1-3b-masked-pair-20261208; window=s-t2-g1-3b; entry=run_task2_masked_pair.py ;;
@@ -11,8 +12,15 @@ case "$mode" in
         case "$arm" in control|novelty_only) ;; *) exit 2 ;; esac
         run=m-task1-g1-4a-matched-${arm//_/-}-20261208
         window=m-t1-g1-4a-${arm//_/-}
+        single_parent_arm=true
         entry=run_m_task1_clean_parent.py ;;
     G1-4b) run=m-task2-g1-4b-matched-chain-20261208; window=m-t2-g1-4b; entry=run_task2_masked_pair.py ;;
+    G1-4c)
+        case "$arm" in control|novelty_only) ;; *) exit 2 ;; esac
+        run=m-task1-g1-4c-${arm//_/-}-20261209
+        window=m-t1-g1-4c-${arm//_/-}
+        single_parent_arm=true
+        entry=run_m_task1_clean_parent.py ;;
     *) exit 2 ;;
 esac
 
@@ -33,7 +41,7 @@ test -z "$(git -C "$source" status --porcelain)"
 test "$(cat "$out/preflight-exit-code")" = 0
 test -s "$out/preflight.json"
 test ! -e "$out/comparison.json"
-if [[ "$mode" = G1-4a-matched ]]; then test ! -e "$out/$arm/endpoint.json"; fi
+if "$single_parent_arm"; then test ! -e "$out/$arm/endpoint.json"; fi
 sha=$(sha256sum "$out/input-plan.json" | cut -d ' ' -f1)
 tmux has-session -t '=zhy'
 exec 9>"$out/startup.lock"
@@ -42,7 +50,7 @@ if tmux list-windows -t '=zhy' -F '#{window_name}' | grep -Fxq "$window"; then e
 
 job=$(cat <<'BASH'
 set -euo pipefail
-repo=$1 out=$2 source=$3 python=$4 gpu=$5 commit=$6 sha=$7 entry=$8 mode=$9 arm=${10}
+repo=$1 out=$2 source=$3 python=$4 gpu=$5 commit=$6 sha=$7 entry=$8 mode=$9 arm=${10} single_parent_arm=${11}
 cd "$repo"
 exec >>"$out/console.log" 2>&1
 exec 8>"$out/heartbeat.lock"
@@ -106,7 +114,7 @@ awk -F', *' -v uuid="$gpu" '$1==uuid {found=1} END {exit found}' <<<"$apps"
 command=("$python" -B -u "$source/tools/owod/$entry" --plan "$out/input-plan.json" --plan-sha256 "$sha" --output "$out")
 if [[ "$mode" = G1-3a || "$mode" = G1-3b || "$mode" = G1-4b ]]; then
     "${command[@]}"
-elif [[ "$mode" = G1-4a-matched ]]; then
+elif "$single_parent_arm"; then
     "${command[@]}" --arm "$arm"
 else
     "${command[@]}" --arm control
@@ -127,4 +135,4 @@ BASH
 )
 
 tmux new-window -d -P -F '#{pane_id} #{pane_pid}' -t '=zhy' -n "$window" /bin/bash -lc "$job" _ \
-    "$repo" "$out" "$source" "$python" "$gpu" "$commit" "$sha" "$entry" "$mode" "$arm"
+    "$repo" "$out" "$source" "$python" "$gpu" "$commit" "$sha" "$entry" "$mode" "$arm" "$single_parent_arm"

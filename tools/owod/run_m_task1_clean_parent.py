@@ -25,6 +25,7 @@ from tools.owod.strict_setting import configure_run
 
 
 ARMS = {'control': None, 'novelty_only': .5}
+PARENT_BUDGETS = {'G1-4a': 4, 'G1-4c': 10}
 
 
 def training_args(plan, arm, output, device):
@@ -101,13 +102,16 @@ def main():
     plan = read_json(verified(dict(path=cli.plan, sha256=cli.plan_sha256)))
     output = cli.output.resolve()
     budget = plan['budget']
+    roadmap_id = plan['roadmap_id']
     if plan.get('instance_mode', 'legacy') not in ('legacy', 'matched'):
         raise ValueError('Unexpected Task 1 parent instance mode')
-    if ((plan['roadmap_id'], plan['protocol'], plan['task'], plan['formal'], plan['author_test_evaluations'])
-            != ('G1-4a', 'm-owodb', 1, False, 0) or plan['arms'] != ARMS or len(plan['active_classes']) != 20
-            or (budget['epochs'], budget['batch'], budget['seed']) != (4, 2, 42)
+    if ((plan['protocol'], plan['task'], plan['formal'], plan['author_test_evaluations'])
+            != ('m-owodb', 1, False, 0) or plan['arms'] != ARMS or len(plan['active_classes']) != 20
+            or roadmap_id not in PARENT_BUDGETS
+            or (roadmap_id == 'G1-4c' and plan.get('instance_mode') != 'matched')
+            or (budget['epochs'], budget['batch'], budget['seed']) != (PARENT_BUDGETS[roadmap_id], 2, 42)
             or budget['steps_per_arm'] != budget['epochs'] * (plan['fit_images'] // budget['batch'])):
-        raise ValueError('Unexpected G1-4a parent training plan')
+        raise ValueError('Unexpected M Task 1 parent training plan')
     extension = verified(dict(path=MSDA.__file__, sha256=plan['extension_sha256']))
     if extension.resolve().parent != Path.cwd():
         raise ValueError('Use the verified extension at the shared repository root')
