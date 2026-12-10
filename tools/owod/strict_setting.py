@@ -5,6 +5,11 @@ import math
 from tools.owod.protocol import (file_sha256, read_json, resolve_image_root, stage_files,
                                  RETIRED_MESSAGE)
 
+G1_5_INCREMENT_EPOCHS = 50
+G1_5_FINETUNE_EPOCHS = 3
+G1_5_INCREMENT_LR = (5e-5, 5e-6)
+G1_5_FINETUNE_LR = (1.5e-5, 5e-7)
+
 
 def fit_finetune_lr_source(args, plan):
     source = plan.get('finetune_lr_branch')
@@ -180,10 +185,28 @@ def configure_run(args):
         raise ValueError('Decoder/bbox LR multiplier must be in (0, 1] and requires decoder-bbox when reduced')
     screening_branch = getattr(args, 'screen_branch_checkpoint', '') and getattr(args, 'screen_author_eval', False)
     fit_branch = getattr(args, 'owod_fit_diagnostic', None) and opens_decoder
+    formal_candidate = getattr(args, 'g1_5', False)
+    if formal_candidate:
+        stage = args.owod_stage
+        finetune = args.owod_phase == 'finetune'
+        epochs = G1_5_FINETUNE_EPOCHS if finetune else G1_5_INCREMENT_EPOCHS
+        rates = G1_5_FINETUNE_LR if finetune else G1_5_INCREMENT_LR
+        if (not args.owod_manifest or stage not in range(4) or args.owod_recipe != 'ow-detr-paper'
+                or not args.owod_discovery or not args.graph_routed_adapter or instance_mode != 'matched'
+                or args.discovery_scoring != 'focal' or localization != ('decoder-bbox' if stage else 'frozen')
+                or args.owod_screening or getattr(args, 'owod_fit_diagnostic', None) or args.skip_eval
+                or args.discovery_no_keep or args.task2_protected_refill or args.discovery_known_rank_coef != 0.
+                or args.distill_class_coef != 2. or args.distill_bbox_coef != 5. or decoder_bbox_lr_mult != 1.
+                or (args.epochs, args.lr_drop, args.eval_interval) != (epochs, epochs, epochs)
+                or (args.lr, args.lr_backbone) != rates):
+            raise ValueError('G1-5 requires the locked full-data candidate schedule')
+        args.discovery_duplicate_novelty_iou = .5 if stage == 0 else None
+        args.discovery_ambiguous_objectness_weight = 1.
     if opens_decoder and not (
-            (screening_branch or fit_branch)
-            and getattr(args, 'graph_routed_adapter', False) and args.owod_stage == 1):
-        raise ValueError('decoder-bbox requires a shared-parent Task 2 diagnostic')
+            (formal_candidate and localization == 'decoder-bbox') or
+            ((screening_branch or fit_branch)
+             and getattr(args, 'graph_routed_adapter', False) and args.owod_stage == 1)):
+        raise ValueError('decoder-bbox requires the G1-5 chain or a shared-parent Task 2 diagnostic')
     risk_mode = getattr(args, 'graph_risk_mode', 'learned')
     compute = getattr(args, 'graph_adapter_compute', 'loop')
     if risk_mode not in ('learned', 'disabled') or compute not in ('loop', 'batched'):
@@ -434,7 +457,8 @@ def configure_run(args):
                 raise ValueError('Discovery preservation requires its preceding --pretrained checkpoint, also on resume')
             args.old_class_distillation = True
             args.distill_old_class_ids = list(previous)
-            if 'current_distill' in getattr(args, 'owod_fit_masked_finetune_protections', ()):
+            if ((formal_candidate and phase == 'finetune')
+                    or 'current_distill' in getattr(args, 'owod_fit_masked_finetune_protections', ())):
                 args.distill_old_class_ids = list(args.owod_current_class_ids)
         if getattr(args, 'screen_no_distill', False):
             args.old_class_distillation = False
@@ -551,6 +575,9 @@ def validate_checkpoint(args, checkpoint, resume=False):
         raise ValueError('Checkpoint belongs to an old/custom/different benchmark manifest')
     if getattr(saved, 'owod_recipe', None) != args.owod_recipe:
         raise ValueError('Training recipe changed within the checkpoint chain')
+    formal_candidate = getattr(args, 'g1_5', False)
+    if getattr(saved, 'g1_5', False) != formal_candidate:
+        raise ValueError('G1-5 checkpoints must stay within their formal chain')
     if bool(getattr(saved, 'activation_checkpointing', False)) != bool(getattr(args, 'activation_checkpointing', False)):
         raise ValueError('Activation checkpointing changed within the checkpoint chain')
     if bool(getattr(saved, 'owod_discovery', False)) != bool(getattr(args, 'owod_discovery', False)):
@@ -599,7 +626,8 @@ def validate_checkpoint(args, checkpoint, resume=False):
                 raise ValueError(f'Graph adapter checkpoint cannot change {field}')
         if not branching and getattr(saved, 'graph_routing', 'hard') != getattr(args, 'graph_routing', 'hard'):
             raise ValueError('Graph adapter checkpoint cannot change graph_routing')
-        if (not branching and not registered_adaptation
+        formal_first_transition = formal_candidate and not resume and args.owod_stage == 1 and args.owod_phase == 'increment'
+        if (not branching and not registered_adaptation and not formal_first_transition
                 and getattr(saved, 'graph_localization', 'frozen') != getattr(args, 'graph_localization', 'frozen')):
             raise ValueError('Graph adapter checkpoint cannot change graph_localization')
         for field in ('graph_adapter_rank', 'graph_adapter_last_n', 'graph_risk_beta',

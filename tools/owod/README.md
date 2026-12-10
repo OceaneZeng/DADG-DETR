@@ -94,3 +94,25 @@ tail -F "$out/console.log"
 Set `GPU_UUID` to the verified idle RTX 3090 UUID before launch. For the `0.0`
 arm, use `rank-0` in the run name and launcher argument. The result is written
 to `comparison.json` in the corresponding run directory.
+
+### G1-5 formal chain
+
+`run_benchmark.py --g1-5` uses the selected G1-4c weaker-distillation arm.
+Task 1 uses matched instance transfer and a 0.5 duplicate-novelty IoU. Tasks
+2–4 open the decoder and box head, distill Previous classes during increment
+and Current classes from the increment checkpoint during balanced finetuning.
+Evaluation uses native representative refill through Task 3. Task 4 has all
+80 classes and evaluates the known outputs.
+
+The plan keeps 50 increment epochs at `5e-5` and uses the passing three-epoch
+finetune at `1.5e-5` with zero known-rank loss. Two ranks with batch 1 preserve
+the diagnostic global batch of 2. Distributed sampling and the full author
+rosters change the optimization trajectory. The launcher records the planned
+and actual configuration beside the run. It checks the first two author
+endpoints against the applicable OW-DETR, CAT and PROB floors before continuing.
+
+From the Linux repository root, run the verified candidate checkout's
+`tools/owod/run_g1_5_formal.sh m-owodb "$GPU_A" "$GPU_B"` in the server
+`tree-detr` environment. Use the corresponding `s-owodb` command after M
+completes. Results and `console.log` live under
+`output/dual-protocol-reactivation-20261201/g1-5-{m,s}-20261210/`.

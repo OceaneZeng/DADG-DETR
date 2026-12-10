@@ -12,7 +12,7 @@ from torch.utils.data import DataLoader
 
 from datasets import build_dataset
 from datasets.samplers import DistributedSampler
-from models.graph_local.discovery import build
+from models.graph_local.discovery import build, native_representative_queries
 from models.graph_local.routed_adapter import install_specs
 from models.ops.functions.ms_deform_attn_func import MSDA
 from models.owod_benchmark_eval import evaluate_author_benchmark, overlaps, voc_prediction_box
@@ -22,7 +22,7 @@ from tools.owod.protocol import file_sha256, resolve_image_root, stage_files
 from tools.owod.reevaluate_m_task1_locked_unknown import PREDICTION_FIELDS, select_locked_unknown
 from tools.owod.run_s_task1_fresh_reference import atomic_torch_save, checked_cohort
 from tools.owod.screening_data import write_json
-from util.box_ops import box_cxcywh_to_xyxy, box_iou
+from util.box_ops import box_cxcywh_to_xyxy
 from util.misc import collate_fn
 
 
@@ -38,46 +38,19 @@ def select_native_representative_refill(post, values, size, visible, canonical):
     unknown = native['labels'] == 91
     native_ids = (top[indexed['labels'] == 91] // categories.numel()).tolist()
     quality, raw = values['geometry_quality'][0], raw[0]
-    if quality.shape != raw.shape or not torch.isfinite(quality).all() or not ((quality >= 0) & (quality <= 1)).all():
-        raise ValueError('Invalid localization quality for representative refill')
-    ranking = (raw * quality).argsort(descending=True, stable=True).tolist()
-    raw = raw.cpu()
-    if not torch.equal(native['scores'][unknown], raw[native_ids]):
+    if not torch.equal(native['scores'][unknown], raw.cpu()[native_ids]):
         raise ValueError('The native unknown scores changed')
 
     decoder = values['pred_boxes'][0]
-    normalized = box_cxcywh_to_xyxy(decoder.cpu())
-    conflicts = box_iou(normalized, normalized)[0].numpy() > .5
-    representatives, redundant = [], []
-    for query in native_ids:
-        if conflicts[query, representatives].any():
-            redundant.append(query)
-        else:
-            representatives.append(query)
-    occupied = set(native_ids)
-    refills = []
-    for query in ranking:
-        if len(refills) == len(redundant):
-            break
-        if query not in occupied and not conflicts[query, representatives + refills].any():
-            refills.append(query)
-
-    selection = dict(changed=len(refills), fallback=len(refills) < len(redundant),
-                     native_representatives=len(representatives), redundant_native_slots=len(redundant))
-    if not refills:
+    chosen, selection = native_representative_queries(decoder, raw, quality, native_ids)
+    if chosen is None:
         return native, native, selection
-    # Fill the weakest redundant slots first and keep stronger duplicates if needed.
-    replaced = set(redundant[-len(refills):])
-    chosen = torch.tensor([query for query in native_ids if query not in replaced] + refills)
-    chosen = chosen[raw[chosen].argsort(descending=True, stable=True)]
-    if len(chosen.unique()) != len(native_ids) or not set(representatives) <= set(chosen.tolist()):
-        raise ValueError('Representative refill changed the quota or discarded a native representative')
     h, w = size.unbind()
     absolute = (box_cxcywh_to_xyxy(decoder) * torch.stack((w, h, w, h))).cpu()
     if not torch.equal(native['boxes'][unknown], absolute[native_ids]):
         raise ValueError('Native unknown box coordinates changed')
     candidate = {key: value.clone() for key, value in native.items()}
-    candidate['scores'][unknown], candidate['boxes'][unknown] = raw[chosen], absolute[chosen]
+    candidate['scores'][unknown], candidate['boxes'][unknown] = raw.cpu()[chosen], absolute[chosen]
     return native, candidate, selection
 
 

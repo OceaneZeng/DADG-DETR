@@ -1,5 +1,6 @@
 """Protect the low-LR full M task chain and its independent launch directory."""
 import copy
+import json
 import os
 from pathlib import Path
 import shlex
@@ -7,9 +8,12 @@ import shutil
 import subprocess
 
 import pytest
+import torch
 
+from main import get_args_parser
+from models.graph_local.discovery import DiscoveryPostProcess
 from tools.owod import run_benchmark
-from tools.owod.strict_setting import validate_checkpoint
+from tools.owod.strict_setting import configure_run, validate_checkpoint
 from tools.owod.tests.test_discovery_v7 import configured, inputs
 
 
@@ -18,6 +22,65 @@ def ranking_full(inputs):
     inputs.discovery_pseudo_normalization = 'count'
     inputs.discovery_known_rank_coef = 1.
     return run_benchmark.build_plan(inputs)
+
+
+def test_g1_5_plan_preserves_the_registered_phase_and_teacher_scope(inputs):
+    inputs.task1_only = False
+    inputs.g1_5 = True
+    inputs.discovery_pseudo_ramp_epochs = 0
+    inputs.instance_mode = 'matched'
+    inputs.discovery_scoring = 'focal'
+    inputs.batch_size = 1
+    plan = run_benchmark.build_plan(inputs)
+    assert plan['g1_5']['effective_batch_size'] == 2
+    phases = [run for run in plan['runs'] if run.get('kind') != 'calibration']
+    assert [run['epochs'] for run in phases] == [50, 50, 3, 50, 3, 50, 3]
+    previous = None
+    for run in phases:
+        command = run['command']
+        index = next(i for i, value in enumerate(command) if Path(value).name == 'main.py')
+        args = get_args_parser().parse_args(command[index + 1:])
+        if args.graph_gnn_checkpoint:
+            gnn = Path(args.graph_gnn_checkpoint)
+            gnn.parent.mkdir(parents=True, exist_ok=True)
+            gnn.touch()
+        configure_run(args)
+        assert args.discovery_duplicate_novelty_iou == (.5 if run['stage'] == 0 else None)
+        assert args.graph_localization == ('decoder-bbox' if run['stage'] else 'frozen')
+        if previous is not None:
+            assert args.pretrained == previous
+            expected = args.owod_current_class_ids if args.owod_phase == 'finetune' else args.owod_previous_class_ids
+            assert args.distill_old_class_ids == expected
+        previous = str(Path(run['output_dir']) / 'checkpoint.pth')
+
+
+def test_g1_5_requires_strict_author_milestone(tmp_path):
+    floors = run_benchmark.G1_5_MILESTONES['m-owodb'][0]
+    run = dict(stage=0, phase='increment', output_dir=str(tmp_path), epochs=50)
+    (tmp_path / 'training_complete.json').write_text('{"last_epoch": 49}')
+    (tmp_path / 'checkpoint.pth').touch()
+    log = tmp_path / 'metrics.jsonl'
+    log.write_text(json.dumps(dict(epoch=49, test_owod_known_ap50=.601, test_owod_u_recall=.237)))
+    assert not run_benchmark.g1_5_milestone(tmp_path, run, floors)
+    log.write_text(json.dumps(dict(epoch=49, test_owod_known_ap50=.601, test_owod_u_recall=.238)))
+    assert run_benchmark.g1_5_milestone(tmp_path, run, floors)
+
+
+def test_g1_5_refill_preserves_the_known_slots_and_unknown_quota():
+    options = dict(known_ids=[1], max_detections=3, scoring='focal')
+    outputs = dict(pred_logits=torch.tensor([[[-9., -4.], [-9., -4.], [-9., -4.], [-9., 8.5]]]),
+                   pred_objectness=torch.full((1, 4), 8.),
+                   pred_novelty=torch.tensor([[9., 7., 2., -9.]]),
+                   pred_boxes=torch.tensor([[[.2, .2, .2, .2], [.2, .2, .2, .2],
+                                             [.7, .7, .2, .2], [.4, .4, .2, .2]]]),
+                   geometry_quality=torch.ones(1, 4))
+    sizes = torch.tensor([[80, 100]])
+    native, = DiscoveryPostProcess(**options)(outputs, sizes, include_top_indices=True)
+    refill, = DiscoveryPostProcess(**options, representative_refill=True)(outputs, sizes, include_top_indices=True)
+    assert torch.equal(native['labels'], refill['labels'])
+    assert torch.equal(native['boxes'][native['labels'] != 91], refill['boxes'][refill['labels'] != 91])
+    assert native['top_indices'].tolist() == [1, 6, 3]
+    assert refill['top_indices'].tolist() == [1, 6, 5]
 
 
 def test_full_chain_scales_only_training_lrs_and_binds_resume(inputs):

@@ -600,12 +600,44 @@ class DiscoveryCriterion(nn.Module):
         return losses
 
 
+def native_representative_queries(decoder, raw, quality, native_ids):
+    """Replace redundant unknown queries while retaining the native representatives and quota."""
+    selection = dict(changed=0, fallback=False, native_representatives=len(native_ids), redundant_native_slots=0)
+    if len(native_ids) < 2:
+        return None, selection
+    normalized = box_ops.box_cxcywh_to_xyxy(decoder.cpu())
+    conflicts = (box_ops.box_iou(normalized, normalized)[0] > .5).numpy()
+    representatives, redundant = [], []
+    for query in native_ids:
+        (redundant if conflicts[query, representatives].any() else representatives).append(query)
+    if not redundant:
+        return None, selection
+    if quality.shape != raw.shape or not torch.isfinite(quality).all() or not ((quality >= 0) & (quality <= 1)).all():
+        raise ValueError('Invalid localization quality for representative refill')
+
+    occupied = set(native_ids)
+    refills = []
+    for query in (raw * quality).argsort(descending=True, stable=True).tolist():
+        if query not in occupied and not conflicts[query, representatives + refills].any():
+            refills.append(query)
+            if len(refills) == len(redundant):
+                break
+    selection = dict(changed=len(refills), fallback=len(refills) < len(redundant),
+                     native_representatives=len(representatives), redundant_native_slots=len(redundant))
+    if not refills:
+        return None, selection
+    replaced = set(redundant[-len(refills):])
+    chosen = torch.tensor([query for query in native_ids if query not in replaced] + refills)
+    return chosen[raw.cpu()[chosen].argsort(descending=True, stable=True)], selection
+
+
 class DiscoveryPostProcess(PostProcess):
-    def __init__(self, *args, scoring='hierarchical', **kwargs):
+    def __init__(self, *args, scoring='hierarchical', representative_refill=False, **kwargs):
         super().__init__(*args, **kwargs)
         if scoring not in ('hierarchical', 'focal', 'focal_class_only'):
             raise ValueError('Unknown discovery scoring rule')
         self.scoring = scoring
+        self.representative_refill = representative_refill
 
     def candidate_scores(self, outputs):
         # Hierarchical is the existing reference. Focal uses independent class
@@ -633,6 +665,17 @@ class DiscoveryPostProcess(PostProcess):
         values, positions = scores.topk(min(self.max_detections, scores.shape[1]), dim=1)
         queries = positions // len(categories)
         labels = categories[positions % len(categories)]
+        if self.representative_refill and len(self.known_ids) < 80:
+            for index, (row_labels, row_queries) in enumerate(zip(labels, queries)):
+                slots = row_labels == 91
+                chosen, _ = native_representative_queries(outputs['pred_boxes'][index], unknown[index],
+                                                          outputs['geometry_quality'][index],
+                                                          row_queries[slots].tolist())
+                if chosen is not None:
+                    chosen = chosen.to(queries.device)
+                    queries[index, slots] = chosen
+                    values[index, slots] = unknown[index, chosen]
+                    positions[index, slots] = chosen * len(categories) + len(categories) - 1
         boxes = torch.gather(box_ops.box_cxcywh_to_xyxy(outputs['pred_boxes']), 1,
                              queries[..., None].expand(-1, -1, 4))
         h, w = target_sizes.unbind(1)
@@ -705,7 +748,7 @@ def build_discovery_postprocessor(args):
         min_same_class_iou = .70 if getattr(args, 'task2_refill_same_class_overlap', False) else None
         return UnknownRefillScore(protected_ids=args.owod_current_class_ids,
                                   min_same_class_iou=min_same_class_iou, **options)
-    return DiscoveryPostProcess(**options)
+    return DiscoveryPostProcess(representative_refill=getattr(args, 'g1_5', False), **options)
 
 
 def build(args):

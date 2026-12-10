@@ -143,6 +143,7 @@ def get_args_parser():
                         help='Stage index in --owod-manifest, recorded in run metadata')
     parser.add_argument('--owod-phase', choices=('increment', 'finetune'), default='increment')
     parser.add_argument('--owod-recipe', choices=('ore-paper', 'ow-detr-paper'), default=None)
+    parser.add_argument('--g1-5', action='store_true', help='Use the locked G1-5 formal candidate')
     parser.add_argument('--backbone-weights', default='',
                         help='Backbone-only pretraining weights; S-OWODB uses original DINO ResNet-50')
     parser.add_argument('--unknown-threshold', default=0.5, type=float,
