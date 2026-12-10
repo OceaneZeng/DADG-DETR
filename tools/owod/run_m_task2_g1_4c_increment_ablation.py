@@ -53,10 +53,14 @@ def main():
     roadmap_id = plan['roadmap_id']
     giou_weight = plan.get('increment_current_low_iou_giou_weight', 1.)
     distill_coef = plan.get('increment_distill_class_coef', 4.)
-    expected_treatment = {'G1-4c-inc-loc': (2., 4.), 'G1-4c-inc-distill': (1., 2.)}
+    expected_treatment = {
+        'G1-4c-inc-loc': (2., 4.),
+        'G1-4c-inc-distill': (1., 2.),
+        'G1-4c-inc-loc-distill': (2., 2.),
+    }
     if ((plan['protocol'], plan['task'], plan['formal'], plan['author_test_evaluations']) != ('m-owodb', 2, False, 0)
             or (giou_weight, distill_coef) != expected_treatment.get(roadmap_id)):
-        raise ValueError('Expected one registered M Task 2 increment treatment')
+        raise ValueError('Expected a registered M Task 2 increment treatment')
     original = read_json(verified_fit_path(plan['same_parent_plan']))
     same_parent = read_json(verified_fit_path(plan['same_parent_comparison']))
     rank_zero = read_json(verified_fit_path(plan['rank_zero_comparison']))
@@ -87,9 +91,9 @@ def main():
     if baseline['adaptation']['distill_class_coef'] != 4.:
         raise ValueError('Expected the archived increment distillation coefficient')
     branch = dict(baseline)
-    if roadmap_id == 'G1-4c-inc-loc':
+    if giou_weight != 1.:
         branch['increment_current_low_iou_giou_weight'] = giou_weight
-    else:
+    if distill_coef != baseline['adaptation']['distill_class_coef']:
         branch['adaptation'] = dict(baseline['adaptation'], distill_class_coef=distill_coef)
     manifest_path = verified_fit_path(cohort['data_manifest'])
     manifest = read_json(manifest_path)

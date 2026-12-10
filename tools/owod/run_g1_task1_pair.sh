@@ -59,6 +59,10 @@ case "$mode" in
         run=m-task2-g1-4c-inc-distill-20261210
         window=m-t2-g1-4c-inc-distill
         entry=run_m_task2_g1_4c_increment_ablation.py ;;
+    G1-4c-inc-loc-distill)
+        run=m-task2-g1-4c-inc-loc-distill-20261210
+        window=m-t2-g1-4c-inc-loc-distill
+        entry=run_m_task2_g1_4c_increment_ablation.py ;;
     *) exit 2 ;;
 esac
 
@@ -150,7 +154,7 @@ PY
 apps=$(nvidia-smi --query-compute-apps=gpu_uuid,pid --format=csv,noheader,nounits)
 awk -F', *' -v uuid="$gpu" '$1==uuid {found=1} END {exit found}' <<<"$apps"
 command=("$python" -B -u "$source/tools/owod/$entry" --plan "$out/input-plan.json" --plan-sha256 "$sha" --output "$out")
-if [[ "$mode" = G1-3a || "$mode" = G1-3b || "$mode" = G1-4b || "$mode" = G1-4c-task2 || "$mode" = G1-4c-replay || "$mode" = G1-4c-rank || "$mode" = G1-4c-round3 || "$mode" = G1-4c-current-pos2 || "$mode" = G1-4c-current-errors || "$mode" = G1-4c-stage-loc-audit || "$mode" = G1-4c-inc-loc || "$mode" = G1-4c-inc-distill ]]; then
+if [[ "$mode" = G1-3a || "$mode" = G1-3b || "$mode" = G1-4b || "$mode" = G1-4c-task2 || "$mode" = G1-4c-replay || "$mode" = G1-4c-rank || "$mode" = G1-4c-round3 || "$mode" = G1-4c-current-pos2 || "$mode" = G1-4c-current-errors || "$mode" = G1-4c-stage-loc-audit || "$mode" = G1-4c-inc-loc || "$mode" = G1-4c-inc-distill || "$mode" = G1-4c-inc-loc-distill ]]; then
     "${command[@]}"
 elif "$single_parent_arm"; then
     "${command[@]}" --arm "$arm"
