@@ -74,7 +74,7 @@ def crop(image, target, region):
 def hflip(image, target):
     flipped_image = F.hflip(image)
 
-    w, h = image.size
+    w, _ = F.get_image_size(image)
 
     target = target.copy()
     if "boxes" in target:
@@ -122,13 +122,14 @@ def resize(image, target, size, max_size=None):
         else:
             return get_size_with_aspect_ratio(image_size, size, max_size)
 
-    size = get_size(image.size, size, max_size)
+    original_size = F.get_image_size(image)
+    size = get_size(original_size, size, max_size)
     rescaled_image = F.resize(image, size)
 
     if target is None:
         return rescaled_image, None
 
-    ratios = tuple(float(s) / float(s_orig) for s, s_orig in zip(rescaled_image.size, image.size))
+    ratios = tuple(float(s) / float(s_orig) for s, s_orig in zip(F.get_image_size(rescaled_image), original_size))
     ratio_width, ratio_height = ratios
 
     target = target.copy()

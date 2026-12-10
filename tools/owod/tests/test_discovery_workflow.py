@@ -105,8 +105,7 @@ def test_ap_comparison_uses_all_final_phases_and_checks_actual_args(chains):
     assert result['mean_task_current_ap50_delta'] == 1
     assert result['ap_improved_on_this_run']
     checkpoint = Path(b['runs'][0]['output_dir']) / 'checkpoint.pth'
-    with torch.serialization.safe_globals([argparse.Namespace]):
-        saved = torch.load(checkpoint, weights_only=True)
+    saved = validate_discovery.load_checkpoint_metadata(checkpoint)
     saved['args'].lr *= 2  # Plan identical, actual training changed.
     torch.save(saved, checkpoint)
     with pytest.raises(ValueError, match='launch arguments: lr'):

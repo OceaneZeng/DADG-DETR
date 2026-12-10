@@ -22,6 +22,9 @@ def test_adaptive_controller_updates_normalized_weights_and_round_trips_state():
     initial = controller.model_weight.item()
     for loss in (4.0, 4.0, 1.0, 1.0):
         controller.observe(torch.tensor(loss))
+    # CAT Algorithm 1 begins adjusting after the start iteration.
+    assert controller.model_weight.item() == initial
+    controller.observe(torch.tensor(1.0))
     assert controller.model_weight.item() < initial
     torch.testing.assert_close(controller.model_weight + controller.input_weight,
                                torch.tensor(1.0))

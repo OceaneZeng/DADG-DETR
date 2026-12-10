@@ -7,7 +7,7 @@ from tools.owod.capacity_probe import open_detection_parameters, gradient_paths
 def test_isolation_preserves_frozen_scores_boxes_and_shared_budget():
     from models.graph_local.discovery import DiscoveryPostProcess
     from tools.owod.capacity_probe import isolated_predictions
-    reference = {'pred_logits': torch.tensor([[[0., 3., 1.], [0., 1., 2.]]]),
+    reference = {'pred_logits': torch.tensor([[[0., 3., 1.], [0., 1., 2.2]]]),
                  'pred_boxes': torch.tensor([[[.2, .2, .1, .1], [.7, .7, .2, .2]]]),
                  'pred_objectness': torch.tensor([[2., 1.]]),
                  'pred_novelty': torch.tensor([[-1., .5]])}

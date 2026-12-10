@@ -157,7 +157,12 @@ def verify_dataset(directory, protocol, source=None, decode_images=False):
 def prepare_dataset(protocol, source, directory, decode_images=False):
     """Publish only a fully validated dataset; reuse unchanged prepared data."""
     source, directory = Path(source).resolve(), Path(directory).resolve()
-    if (directory / 'split_manifest.json').is_file():
+    manifest_path = directory / 'split_manifest.json'
+    if manifest_path.is_file():
+        manifest = read_json(manifest_path)
+        expected = source / 'JPEGImages' if protocol == 'm-owodb' else source
+        if resolve_image_root(manifest_path, manifest) != expected:
+            raise ValueError(f'Refusing to reuse a dataset prepared from another raw source root: {directory}')
         report = verify_dataset(directory, protocol, source, decode_images)
         report['action'] = 'reused'
         return report
