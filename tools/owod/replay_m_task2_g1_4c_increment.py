@@ -13,25 +13,50 @@ from models.ops.functions.ms_deform_attn_func import MSDA
 from tools.owod.diagnose_learning import make_loader
 from tools.owod.protocol import file_sha256, read_json, resolve_image_root
 from tools.owod.run_m_task2_decoder_distill import EXTENSION_SHA, pin
-from tools.owod.run_task2_masked_pair import CANDIDATE, FROZEN, measure, registered_cohort
+from tools.owod.run_task2_masked_pair import CANDIDATE, FROZEN, GATES, gate_result, measure, registered_cohort
 from tools.owod.screening_data import verified_fit_path
+
+
+def round3_endpoint(reference, command, checkpoint_ref):
+    checkpoint = verified_fit_path(checkpoint_ref)
+    if checkpoint != reference.parent / 'finetune' / 'checkpoint0002.pth':
+        raise ValueError('Expected the archived rank-zero third-round checkpoint')
+    saved = load_local_checkpoint(checkpoint)
+    cfg = saved['args']
+    source = command.index('--owod-fit-diagnostic') + 2
+    if (saved['epoch'], cfg.owod_phase, cfg.owod_stage, cfg.discovery_known_rank_coef, cfg.distill_class_coef,
+            cfg.skip_eval, cfg.owod_fit_diagnostic_sha256) != (2, 'finetune', 1, 0., 2., True, command[source]):
+        raise ValueError('The checkpoint is from a different finetune arm or round')
+    return dict(checkpoint=str(checkpoint), sha256=checkpoint_ref['sha256'], epoch=2)
 
 
 def rank_zero_round3(plan):
     reference = Path(verified_fit_path(plan['rank_zero_comparison']))
     report = read_json(reference)
-    checkpoint = verified_fit_path(plan['checkpoint'])
-    if ((report['status'], report['known_rank_coef'], report['plan_sha256'])
-            != ('complete', 0., plan['rank_zero_plan_sha256'])
-            or checkpoint != reference.parent / 'finetune' / 'checkpoint0002.pth'):
-        raise ValueError('Expected the archived rank-zero third-round checkpoint')
-    saved = load_local_checkpoint(checkpoint)
-    cfg = saved['args']
-    source = report['command'].index('--owod-fit-diagnostic') + 2
-    if (saved['epoch'], cfg.owod_phase, cfg.owod_stage, cfg.discovery_known_rank_coef,
-            cfg.skip_eval, cfg.owod_fit_diagnostic_sha256) != (2, 'finetune', 1, 0., True, report['command'][source]):
-        raise ValueError('The checkpoint is from a different finetune arm or round')
-    return dict(checkpoint=str(checkpoint), sha256=plan['checkpoint']['sha256'], epoch=2), report['rows'][CANDIDATE]
+    if (report['status'], report['known_rank_coef'], report['plan_sha256']) != (
+            'complete', 0., plan['rank_zero_plan_sha256']):
+        raise ValueError('Expected the archived rank-zero comparison')
+    endpoint = round3_endpoint(reference, report['command'], plan['checkpoint'])
+    return endpoint, report['rows'][CANDIDATE]
+
+
+def increment_ablation_round3(plan, holdout):
+    endpoints, final_rows = {}, {}
+    frozen = None
+    for arm in ('G1-4c-inc-distill', 'G1-4c-inc-loc-distill'):
+        source = plan['arms'][arm]
+        reference = Path(verified_fit_path(source['comparison']))
+        report = read_json(reference)
+        if (report['roadmap_id'], report['status'], report['holdout'], report['formal'],
+                report['author_test_evaluations']) != (arm, 'complete', holdout, False, 0):
+            raise ValueError(f'{arm} must be the archived comparison on the sealed holdout')
+        if frozen is None:
+            frozen = report['rows'][FROZEN]
+        if report['rows'][FROZEN] != frozen:
+            raise ValueError('Both comparisons must use the same frozen endpoint')
+        endpoints[arm] = round3_endpoint(reference, report['finetune_command'], source['checkpoint'])
+        final_rows[arm] = report['rows'][CANDIDATE]
+    return endpoints, frozen, final_rows
 
 
 def main():
@@ -48,7 +73,7 @@ def main():
             original['author_test_evaluations']) != ('G1-4c', 'm-owodb', 'same_parent', False, 0):
         raise ValueError('Expected the archived same-parent G1-4c plan')
     mode = plan.get('replay_mode', 'same_parent_increments')
-    passes = {'same_parent_increments': 2, 'rank_zero_round3': 1}.get(mode)
+    passes = {'same_parent_increments': 2, 'rank_zero_round3': 1, 'increment_ablation_round3': 2}.get(mode)
     if passes is None or (plan['optimizer_updates'], plan['author_test_evaluations'],
                           plan['expected_forwards']) != (0, 0, passes * 384):
         raise ValueError('Use the fixed replay budget on 384 images')
@@ -65,6 +90,8 @@ def main():
     endpoints = {}
     if mode == 'rank_zero_round3':
         endpoints[mode], rank_zero_final = rank_zero_round3(plan)
+    elif mode == 'increment_ablation_round3':
+        endpoints, frozen, final_rows = increment_ablation_round3(plan, holdout)
     else:
         for arm in (FROZEN, CANDIDATE):
             phase = plan['increments'][arm]
@@ -103,6 +130,14 @@ def main():
             print(f'Evaluating archived {arm} at epoch {endpoint["epoch"]}', flush=True)
             rows[arm] = measure(endpoint, loader, dataset, specification, previous, current)
             torch.cuda.empty_cache()
+        if mode == 'increment_ablation_round3':
+            view = identity['selection_view']
+            gates = {arm: gate_result(frozen['views'][view]['metrics'], row['views'][view]['metrics'],
+                                      GATES['m-owodb'], check_competence=True) for arm, row in rows.items()}
+            pin(output / 'comparison.json', dict(identity, status='complete', forwards=passes * len(dataset),
+                                                 rows=rows, frozen=frozen, fourth_round=final_rows, gates=gates,
+                                                 passed=any(gate['passed'] for gate in gates.values())))
+            return
         if mode == 'rank_zero_round3':
             comparison_key, control, tested = 'delta_vs_rank_zero_final', rank_zero_final, rows[mode]
         else:
