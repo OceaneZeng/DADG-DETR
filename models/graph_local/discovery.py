@@ -386,6 +386,10 @@ class DiscoveryCriterion(nn.Module):
             from .instance_proposals import SMALL_BOX_QUALITY_WEIGHT
             self.weight_dict['loss_small_box_quality_rank'] = SMALL_BOX_QUALITY_WEIGHT
         self.epoch = 0
+        self.bank = None
+        if getattr(args, 'g1_6_bank', False):
+            from .pseudo_bank import PersistentPseudoBank
+            self.bank = PersistentPseudoBank()
         self.pseudo_epoch_offset = getattr(args, 'discovery_pseudo_epoch_offset', 0)
         self.evidence = None
         self.weight_dict.update(loss_objectness=1., loss_unknown=1., loss_discovery_route=1.,
@@ -394,6 +398,29 @@ class DiscoveryCriterion(nn.Module):
             self.weight_dict['loss_discovery_rank'] = self.known_rank_coef
         if self.duplicate_rank_coef:
             self.weight_dict['loss_discovery_duplicate_rank'] = self.duplicate_rank_coef
+
+    @torch.no_grad()
+    def replay_bank(self, outputs, targets, candidates, positive, pseudo, confidence):
+        """Replay stored pseudo boxes on matched, unclaimed queries; then store this step's mined boxes.
+
+        Only mined boxes are written back, so replayed boxes decay unless re-mined.
+        """
+        from .pseudo_bank import inject, record
+        injected = 0
+        mined = pseudo.clone()
+        matches = candidates['matches']
+        for batch, target in enumerate(targets):
+            image_id = int(target['image_id'])
+            affine = target['view_affine'].cpu()
+            boxes = outputs['pred_boxes'][batch].detach()
+            for query, score in inject(self.bank, image_id, self.epoch, affine, boxes, target['boxes'],
+                                       positive[batch] | pseudo[batch], matches[batch] >= 0):
+                pseudo[batch, query] = True
+                confidence[batch, query] = max(float(confidence[batch, query]), score)
+                injected += 1
+            record(self.bank, image_id, self.epoch, affine, boxes,
+                   torch.where(mined[batch])[0].cpu(), candidates['weights'][batch].detach())
+        return injected
 
     def forward(self, outputs, targets):
         # Unknown GT in full evaluation annotations is never visible to losses.
@@ -425,6 +452,10 @@ class DiscoveryCriterion(nn.Module):
         for batch, (queries, matches) in enumerate(indices):
             positive[batch, queries] = True
             semantic[batch, queries] = targets[batch]['labels'][matches]
+        bank_injected = bank_entries = None
+        if self.bank is not None and teacher is not None:
+            bank_injected = self.replay_bank(outputs, targets, candidates, positive, pseudo, confidence)
+            bank_entries = float(len(self.bank))
         foreground, foreground_weights, proposal_weights = proposal_supervision(
             positive, pseudo, confidence)
         # Only two-view low-saliency matches are trusted negatives. In warmup,
@@ -577,6 +608,9 @@ class DiscoveryCriterion(nn.Module):
         anchor &= affinity.gather(-1, semantic.clamp_min(0)[..., None]).squeeze(-1) > -100
         losses['loss_affinity'] = (F.cross_entropy(affinity[anchor] / .1, semantic[anchor])
                                    if anchor.any() else affinity.sum() * 0)
+        if bank_injected is not None:
+            losses['discovery_bank_injected_per_image'] = confidence.new_tensor(bank_injected / pseudo.shape[0])
+            losses['discovery_bank_entries'] = confidence.new_tensor(bank_entries)
         losses['discovery_pseudo_count'] = pseudo.sum().float()
         losses['discovery_pseudo_per_image'] = pseudo.sum().float() / pseudo.shape[0]
         losses['discovery_pseudo_weight_sum'] = confidence.sum()

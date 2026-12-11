@@ -30,11 +30,12 @@ import datasets.transforms as T
 class CocoDetection(TvCocoDetection):
     def __init__(self, img_folder, ann_file, transforms, return_masks, cache_mode=False,
                  local_rank=0, local_size=1, proposal_file=None, source_objects=False, source_box_area=False,
-                 source_ordinary=False):
+                 source_ordinary=False, track_view=False):
         super(CocoDetection, self).__init__(img_folder, ann_file,
                                             cache_mode=cache_mode, local_rank=local_rank, local_size=local_size)
         self._transforms = transforms
         self.prepare = ConvertCocoPolysToMask(return_masks, source_objects, source_box_area, source_ordinary)
+        self.track_view = bool(track_view)
         self.proposal_enabled = bool(proposal_file)
         self.proposal_file = str(proposal_file) if proposal_file else ''
         self._proposal_connection = None
@@ -78,6 +79,8 @@ class CocoDetection(TvCocoDetection):
             if proposals.numel():
                 proposals[:, 2:] += proposals[:, :2]
             target['proposal_boxes'] = proposals
+        if self.track_view:
+            target['view_affine'] = torch.tensor([1., 0., 1., 0.])
         if self._transforms is not None:
             img, target = self._transforms(img, target)
         return img, target
@@ -263,5 +266,6 @@ def build(image_set, args):
                             source_objects=getattr(args, "instance_mode", "legacy") != "legacy",
                             source_box_area=(getattr(args, "screen_small_box_extent", False)
                                              or getattr(args, "screen_small_box_quality_rank", False) or rank_diagnostic),
-                            source_ordinary=rank_diagnostic)
+                            source_ordinary=rank_diagnostic,
+                             track_view=image_set == 'train' and getattr(args, 'g1_6_bank', False))
     return dataset

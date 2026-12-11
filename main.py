@@ -144,6 +144,8 @@ def get_args_parser():
     parser.add_argument('--owod-phase', choices=('increment', 'finetune'), default='increment')
     parser.add_argument('--owod-recipe', choices=('ore-paper', 'ow-detr-paper'), default=None)
     parser.add_argument('--g1-5', action='store_true', help='Use the locked G1-5 formal candidate')
+    parser.add_argument('--g1-6-bank', action='store_true',
+                        help='G1-6-2 diagnostic: replay a persistent per-image pseudo-unknown bank in Task 1')
     parser.add_argument('--backbone-weights', default='',
                         help='Backbone-only pretraining weights; S-OWODB uses original DINO ResNet-50')
     parser.add_argument('--unknown-threshold', default=0.5, type=float,
@@ -471,6 +473,8 @@ def main(args, *, bbox_observer=None, bbox_observer_factory=None):
         model, criterion, postprocessors = build_model(args)
     model.to(device)
     criterion.to(device)
+    if getattr(args, 'g1_6_bank', False) and (not args.owod_discovery or utils.get_world_size() != 1):
+        raise ValueError('The G1-6 bank needs the discovery criterion and a single process')
 
     model_without_ddp = model
     teacher_model = None
@@ -804,6 +808,10 @@ def main(args, *, bbox_observer=None, bbox_observer_factory=None):
         else:
             checkpoint = load_local_checkpoint(args.resume)
         validate_checkpoint(args, checkpoint, resume=True)
+        if getattr(criterion, 'bank', None) is not None:
+            if 'pseudo_bank' not in checkpoint:
+                raise ValueError('G1-6 bank resume requires its saved pseudo bank')
+            criterion.bank.load_state_dict(checkpoint['pseudo_bank'])
         if args.owod_manifest and not args.eval:
             missing_state = {'model', 'optimizer', 'lr_scheduler', 'epoch'} - checkpoint.keys()
             if args.owod_discovery and 'discovery_ema' not in checkpoint:
@@ -989,6 +997,7 @@ def main(args, *, bbox_observer=None, bbox_observer_factory=None):
                     'args': args,
                     **({'pseudo_training_stats': recovery_stats} if recovery_stats else {}),
                     **({'discovery_ema': discovery_teacher.state_dict()} if discovery_teacher is not None else {}),
+                    **({'pseudo_bank': criterion.bank.state_dict()} if getattr(criterion, 'bank', None) is not None else {}),
                 }, checkpoint_path)
             if utils.is_main_process():
                 print(f'Checkpoint saved: epoch={epoch} completed_epochs={epoch + 1} '

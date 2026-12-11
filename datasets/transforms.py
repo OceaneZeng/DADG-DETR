@@ -26,6 +26,10 @@ def crop(image, target, region):
 
     target = target.copy()
     i, j, h, w = region
+    if "view_affine" in target:
+        from models.graph_local.pseudo_bank import compose_crop
+        full_w, full_h = F.get_image_size(image)
+        target["view_affine"] = compose_crop(target["view_affine"], (full_h, full_w), region)
 
     # should we do something wrt the original size?
     target["size"] = torch.tensor([h, w])
@@ -77,6 +81,9 @@ def hflip(image, target):
     w, _ = F.get_image_size(image)
 
     target = target.copy()
+    if "view_affine" in target:
+        from models.graph_local.pseudo_bank import compose_flip
+        target["view_affine"] = compose_flip(target["view_affine"])
     if "boxes" in target:
         boxes = target["boxes"]
         boxes = boxes[:, [2, 1, 0, 3]] * torch.as_tensor([-1, 1, -1, 1]) + torch.as_tensor([w, 0, w, 0])

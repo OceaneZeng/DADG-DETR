@@ -186,6 +186,12 @@ def configure_run(args):
     screening_branch = getattr(args, 'screen_branch_checkpoint', '') and getattr(args, 'screen_author_eval', False)
     fit_branch = getattr(args, 'owod_fit_diagnostic', None) and opens_decoder
     formal_candidate = getattr(args, 'g1_5', False)
+    if getattr(args, 'g1_6_bank', False):
+        if (formal_candidate or not args.owod_manifest or not args.owod_discovery or args.owod_stage != 0
+                or args.owod_phase != 'increment' or not args.owod_screening or getattr(args, 'masks', False)):
+            raise ValueError('The G1-6 bank is a Task 1 increment diagnostic on a sealed screening subset, not a G1-5 formal chain')
+        if getattr(args, 'world_size', 1) != 1:
+            raise ValueError('The G1-6 bank keeps a rank-local store and supports one process only')
     if formal_candidate:
         stage = args.owod_stage
         finetune = args.owod_phase == 'finetune'
@@ -578,6 +584,8 @@ def validate_checkpoint(args, checkpoint, resume=False):
     formal_candidate = getattr(args, 'g1_5', False)
     if getattr(saved, 'g1_5', False) != formal_candidate:
         raise ValueError('G1-5 checkpoints must stay within their formal chain')
+    if bool(getattr(saved, 'g1_6_bank', False)) != bool(getattr(args, 'g1_6_bank', False)):
+        raise ValueError('G1-6 bank setting changed within the checkpoint chain')
     if bool(getattr(saved, 'activation_checkpointing', False)) != bool(getattr(args, 'activation_checkpointing', False)):
         raise ValueError('Activation checkpointing changed within the checkpoint chain')
     if bool(getattr(saved, 'owod_discovery', False)) != bool(getattr(args, 'owod_discovery', False)):
