@@ -80,7 +80,7 @@ def smoke():
     locations = torch.rand(1, 2, 1, 1, 2, 2, device='cuda', requires_grad=True)
     attention = torch.rand(1, 2, 1, 1, 2, device='cuda', requires_grad=True)
     result = MSDeformAttnFunction.apply(value, shapes, start, locations, attention, 1)
-    result.sum().backward()
+    result.backward(torch.ones_like(result))
     if not all(tensor.grad is not None and torch.isfinite(tensor.grad).all()
                for tensor in (value, locations, attention)):
         raise RuntimeError('Nonfinite or missing CUDA/MSDA gradients')
