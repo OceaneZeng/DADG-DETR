@@ -69,6 +69,24 @@ def seal_panels(plan, output):
     return panels
 
 
+def preflight_panels(plan, output, screening):
+    previous = plan.get('previous_preflight')
+    if previous is None:
+        return seal_panels(plan, output)
+    prior_plan_path = verified(previous['plan'])
+    prior_plan = read_json(prior_plan_path)
+    receipt = read_json(verified(previous['receipt']))
+    unchanged = ('protocol', 'task', 'budget', 'instance_mode', 'manifest', 'screening',
+                 'fit', 'known_holdout', 'active_classes', 'extension_sha256')
+    if (any(prior_plan[key] != plan[key] for key in unchanged)
+            or receipt['plan_sha256'] != previous['plan']['sha256']
+            or receipt['commit'] != prior_plan['commit'] or receipt['screening'] != screening):
+        raise ValueError('The existing held-out seal does not match this preflight')
+    for panel in receipt['panels'].values():
+        verified(panel)
+    return receipt['panels']
+
+
 def smoke():
     uuid = os.environ.get('CUDA_VISIBLE_DEVICES', '')
     if (not uuid.startswith('GPU-') or ',' in uuid or torch.cuda.device_count() != 1
@@ -181,7 +199,9 @@ def main():
             candidate = training_args(plan, 'control', output, 'cpu')
             candidate.g1_6_bank = True
             configure_run(candidate)
-            pin_json(receipt, dict(**identity, screening=screening, panels=seal_panels(plan, output)))
+            pin_json(receipt, dict(**identity, screening=screening,
+                                   panels=preflight_panels(plan, output, screening),
+                                   previous_preflight=plan.get('previous_preflight')))
             print(f'Sealed holdout panels and CPU preflight: {receipt}', flush=True)
             return
         preflight = read_json(receipt)
