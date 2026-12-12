@@ -163,10 +163,24 @@ def score_panel(model, native_post, refill_post, dataset, known, evaluation, dev
     return report, misses
 
 
-def run(plan, panels, image_root, manifest, output, device):
+def load_frozen_detector(plan, name, expected_epoch, known, device):
     import torch
+    from tools.owod.gnn_calibration import load_detector
+
+    record = plan['checkpoints'][name]
+    path = verified(record)
+    config = read_json(verified(record['config']))
+    if ((record['epoch'], config['epochs'], config['owod_stage'], config['discovery_scoring'],
+         config['instance_mode'], config['owod_manifest_sha256'], config['owod_known_class_ids'])
+            != (expected_epoch, expected_epoch + 1, 0, 'focal', 'matched', plan['manifest']['sha256'], known)):
+        raise ValueError(f'Unexpected source model configuration: {name}')
+    model, _ = load_detector(Namespace(**config), path, torch.device(device))
+    return model.eval(), config['lightweight']
+
+
+def run(plan, panels, image_root, manifest, output, device):
     from models.graph_local.discovery import DiscoveryPostProcess
-    from tools.owod.gnn_calibration import build_calibration_dataset, load_detector
+    from tools.owod.gnn_calibration import build_calibration_dataset
 
     known = manifest['stages'][0]['classes']
     opts = dict(known_ids=known, scoring='focal', max_detections=50)
@@ -174,18 +188,10 @@ def run(plan, panels, image_root, manifest, output, device):
     refill_post = DiscoveryPostProcess(**opts, representative_refill=True)
     results = {}
     for name, expected_epoch in (('g1_5_m_round50', 49), ('g1_6_2_control_round10', 9)):
-        record = plan['checkpoints'][name]
-        path = verified(record)
-        config = read_json(verified(record['config']))
-        if ((record['epoch'], config['epochs'], config['owod_stage'], config['discovery_scoring'],
-             config['instance_mode'], config['owod_manifest_sha256'], config['owod_known_class_ids'])
-                != (expected_epoch, expected_epoch + 1, 0, 'focal', 'matched', plan['manifest']['sha256'], known)):
-            raise ValueError(f'Unexpected source model configuration: {name}')
-        model, _ = load_detector(Namespace(**config), path, torch.device(device))
-        model.eval()
+        model, lightweight = load_frozen_detector(plan, name, expected_epoch, known, device)
         results[name] = {}
         for label, panel in panels.items():
-            dataset = build_calibration_dataset(image_root, verified(panel), config['lightweight'])
+            dataset = build_calibration_dataset(image_root, verified(panel), lightweight)
             identities = [dataset.coco.imgs[i]['owod_source_id'] for i in dataset.ids]
             evaluation = dict(manifest['evaluation'], image_source_ids=identities, test_split=label,
                               duplicate_test_entries=0)
@@ -193,7 +199,7 @@ def run(plan, panels, image_root, manifest, output, device):
             result, misses = score_panel(model, native_post, refill_post, dataset, known, evaluation, device)
             write_json(output / f'{name}-{label}-misses.json', misses)
             results[name][label] = result
-        del model, _
+        del model
     return results
 
 
