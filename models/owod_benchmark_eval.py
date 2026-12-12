@@ -163,7 +163,8 @@ def voc11_ranks(recall, precision, tp, fp):
 
 def evaluate_author_benchmark(predictions, coco, known_ids, previous_ids, current_ids,
                               specification, *, include_current_stats=False, include_previous_stats=False,
-                              include_wi_sources=False, include_matched_ids=False):
+                              include_wi_sources=False, include_matched_ids=False,
+                              include_unknown_rank_precision=False):
     known = set(known_ids)
     gt, source_to_id = {}, {}
     hidden_classes = defaultdict(list)
@@ -209,6 +210,7 @@ def evaluate_author_benchmark(predictions, coco, known_ids, previous_ids, curren
     wi_sources = {}
     unknown_gt = sum(sum(not difficult for _, difficult in gt[i][-1]) for i in sequence)
     unknown_tp = unknown_count = 0
+    unknown_rank_precision = []
     for label in [*known_ids, -1]:
         track_previous = include_previous_stats and label in previous_ids
         records = {i: {'boxes': [b for b, _ in gt[i][label]],
@@ -288,6 +290,13 @@ def evaluate_author_benchmark(predictions, coco, known_ids, previous_ids, curren
         if label == -1:
             unknown_tp = int(tp[-1]) if len(tp) else 0
             unknown_count = len(items)
+            if include_unknown_rank_precision:
+                cutoffs = (1, 10, 50, 100, 500, 1000, 5000, 10000, 25000, unknown_count)
+                for count in sorted({n for n in cutoffs if 0 < n <= unknown_count}):
+                    hits, errors = int(tp[count - 1]), int(fp[count - 1])
+                    unknown_rank_precision.append(dict(rank=count, true_positives=hits,
+                                                       false_positives=errors, ignored=count - hits - errors,
+                                                       precision=hits / count))
         else:
             a_ose += int(fp_open[-1]) if len(fp_open) else 0
             if len(recall):
@@ -316,6 +325,8 @@ def evaluate_author_benchmark(predictions, coco, known_ids, previous_ids, curren
         result['current_class_stats'] = current_stats
     if include_previous_stats:
         result['previous_class_stats'] = previous_stats
+    if include_unknown_rank_precision:
+        result['unknown_rank_precision'] = unknown_rank_precision
     if specification.get('known_only_screening'):
         return result
     result.update({'unknown_gt': float(unknown_gt), 'unknown_predictions': float(unknown_count)})
