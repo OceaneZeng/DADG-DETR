@@ -165,6 +165,8 @@ def configure_run(args):
                              or getattr(args, 'screen_small_box_quality_rank', False))
     rank_scale = getattr(args, 'screen_rank_feature_grad_scale', 1.)
     detach_rank = getattr(args, 'screen_detach_rank_features', False)
+    if getattr(args, 'screen_matched_rank', False) and not getattr(args, 'screen_unknown_rank', False):
+        raise ValueError('The joint rank screen requires the paired unknown margin')
     if getattr(args, 'screen_unknown_rank', False) and (
             not getattr(args, 'screen_coverage_rank', False) or args.discovery_scoring != 'focal'
             or args.owod_recipe != 'ow-detr-paper' or args.num_queries != 100 or args.discovery_warmup != 1):
@@ -619,6 +621,7 @@ def validate_checkpoint(args, checkpoint, resume=False):
                                ('screen_small_box_quality_rank', False),
                                ('screen_coverage_rank', False),
                                ('screen_unknown_rank', False),
+                               ('screen_matched_rank', False),
                                ('screen_rank_feature_grad_scale', 1.),
                                ('screen_detach_rank_features', False)):
             if field == 'discovery_known_rank_coef' and (from_masked_finetune_parent or (

@@ -160,6 +160,9 @@ def train(plan, output, receipt, *, args=None):
     if getattr(args, 'screen_unknown_rank', False):
         for field in ('unknown_rank_active_unscaled', 'unknown_rank_targets_unscaled', 'loss_unknown_rank'):
             report[field + '_by_epoch'] = [m['train_' + field] for m in metrics]
+    if getattr(args, 'screen_matched_rank', False):
+        for field in ('matched_rank_active_unscaled', 'matched_rank_targets_unscaled', 'loss_matched_rank'):
+            report[field + '_by_epoch'] = [m['train_' + field] for m in metrics]
     return checkpoint, report
 
 

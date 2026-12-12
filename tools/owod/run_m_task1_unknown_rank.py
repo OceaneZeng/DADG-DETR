@@ -1,4 +1,4 @@
-"""G1-6-5. Add a joint top-50 margin to the sealed M Task 1 coverage recipe."""
+"""G1-6-5/6. Compare unknown and matched joint top-50 margins in sealed M Task 1."""
 
 from argparse import ArgumentParser
 import os
@@ -26,7 +26,11 @@ from tools.owod.trace_m_task1_unknown_misses import sealed_panels
 
 def rank_args(plan, output, device):
     args = candidate_args(plan, output, device)
-    args.output_dir = str(output / 'unknown_rank' / 'increment')
+    arm = 'unknown_rank'
+    if plan['roadmap_id'] == 'G1-6-6':
+        arm = 'joint_rank'
+        args.screen_matched_rank = True
+    args.output_dir = str(output / arm / 'increment')
     args.screen_unknown_rank = True
     return args
 
@@ -51,6 +55,21 @@ def references(plan):
             if any(v != audit[arm][label][k] for k, v in panel.items() if k != 'coverage'):
                 raise ValueError(f'Proxy replay mismatch: {arm}/{label}')
             verified(plan['audit_rows'][arm][label])
+    if plan['roadmap_id'] == 'G1-6-6':
+        matched = plan['matched_rank']
+        previous = read_json(verified(plan['previous_arm_plan']))
+        endpoint = read_json(verified(plan['previous_arm_comparison']))
+        admission = read_json(verified(plan['known_admission']))
+        if (previous['roadmap_id'] != 'G1-6-5'
+                or any(plan[k] != previous[k] for k in (*fixed, 'unknown_rank', 'prior_comparison'))
+                or endpoint['plan_sha256'] != plan['previous_arm_plan']['sha256']
+                or endpoint['unknown_rank']['known'] != admission['unknown_rank']['actual']
+                or (matched['weight'], matched['log_margin'], matched['topk'])
+                != (UNKNOWN_RANK_WEIGHT, UNKNOWN_LOG_MARGIN, UNKNOWN_RANK_CUTOFF)):
+            raise ValueError('Changed G1-6-5 reference, admission evidence or matched loss')
+        for record in plan['audit_rows']['unknown_rank'].values():
+            verified(record)
+        baseline['unknown_rank'] = endpoint['unknown_rank']
     return baseline
 
 
@@ -62,12 +81,22 @@ def evaluate(plan, output, receipt, checkpoint):
     selector = model.detr.transformer.instance_proposals
     if selector.rank_within_level or selector.match_encoder_counts or selector.shortlist_multiplier != 12:
         raise ValueError('Changed selector')
-    directory = output / 'unknown_rank'
-    known, _ = replay(model, args, 'known_holdout', plan['known_holdout'], 'unknown_rank', None)
+    name = 'joint_rank' if plan['roadmap_id'] == 'G1-6-6' else 'unknown_rank'
+    directory = output / name
+    if name == 'joint_rank':
+        from tools.owod.audit_m_task1_known_admission import replay as known_replay
+        from tools.owod.gnn_calibration import build_calibration_dataset
+        data = build_calibration_dataset(Path(args.owod_image_root), verified(plan['known_holdout']), args.lightweight)
+        diagnostic, assignments = known_replay(name, model, args, data, None)
+        known = diagnostic['actual']
+        write_json(directory / 'known-admission.json', diagnostic)
+        write_json(directory / 'known-assignments.json', assignments)
+    else:
+        known, _ = replay(model, args, 'known_holdout', plan['known_holdout'], name, None)
     panels, paired = {}, {}
     for label, panel in receipt['panels'].items():
         trace = {}
-        metrics, rows = replay(model, args, label, panel, 'unknown_rank', None, coverage_trace=trace)
+        metrics, rows = replay(model, args, label, panel, name, None, coverage_trace=trace)
         if len(rows) != metrics['unknown_gt']:
             raise ValueError('Missing proxy annotation')
         panels[label] = metrics
@@ -78,7 +107,7 @@ def evaluate(plan, output, receipt, checkpoint):
             source = read_json(verified(records[label]))
             paired[label][arm] = reconcile({int(i): v for i, v in source.items()}, rows,
                                             dict(gt=len(rows)))
-    identity = dict(plan_sha256=receipt['plan_sha256'], arm='unknown_rank',
+    identity = dict(plan_sha256=receipt['plan_sha256'], arm=name,
                     checkpoint_sha256=file_sha256(checkpoint))
     endpoint = dict(identity=identity, batch_size=2, known_ap50=known['known_ap50'],
                     known=known, panels=panels, paired_vs_archive=paired)
@@ -98,8 +127,9 @@ def main():
     rank = plan['unknown_rank']
     if (plan['commit'] != commit or plan['gpu_uuid'] != os.environ.get('CUDA_VISIBLE_DEVICES')
             or file_sha256(Path(MSDA.__file__)) != plan['extension_sha256']
-            or (plan['roadmap_id'], plan['protocol'], plan['task'], plan['formal'], plan['author_test_evaluations'],
-                plan['instance_mode']) != ('G1-6-5', 'm-owodb', 1, False, 0, 'matched')
+            or plan['roadmap_id'] not in ('G1-6-5', 'G1-6-6')
+            or (plan['protocol'], plan['task'], plan['formal'], plan['author_test_evaluations'],
+                plan['instance_mode']) != ('m-owodb', 1, False, 0, 'matched')
             or plan['budget'] != dict(batch=2, epochs=10, seed=42, steps_per_arm=74480)
             or plan['coverage_rank']['weight'] != COVERAGE_RANK_WEIGHT
             or plan['coverage_rank']['margin'] != COVERAGE_RANK_MARGIN
@@ -128,12 +158,16 @@ def main():
         candidate = evaluate(plan, output, receipt, checkpoint)
         control, coverage = baseline['control'], baseline['coverage']
         result = compare(control, candidate, plan['gates'])
+        if plan['roadmap_id'] == 'G1-6-6':
+            result['unknown_rank'] = baseline['unknown_rank']
+            result['deltas_vs_unknown_rank'] = compare(baseline['unknown_rank'], candidate, plan['gates'])['deltas']
+        result[candidate['identity']['arm']] = candidate
         write_json(output / 'comparison.json', dict(
             **identity, run_id=plan['run_id'], protocol='m-owodb', task=1, formal=False,
             author_test_evaluations=0, gpu_uuid=plan['gpu_uuid'], arm_endpoint_round=10, training=training,
-            control=control, coverage=coverage, unknown_rank=candidate,
+            control=control, coverage=coverage,
             deltas_vs_coverage=compare(coverage, candidate, plan['gates'])['deltas'], **result))
-        print(f'G1-6-5 fixed endpoint: {result}', flush=True)
+        print(f"{plan['roadmap_id']} fixed endpoint: {result['checks']} {result['deltas']}", flush=True)
 
 
 if __name__ == '__main__':

@@ -103,7 +103,8 @@ def replay(arm, model, args, data, expected):
 
     actual, hits = evaluate(joint)
     diagnostic, without = evaluate(restricted)
-    if (actual != expected or len(rows) != sum(s['gt'] for s in actual['current_class_stats'].values())
+    if ((expected is not None and actual != expected)
+            or len(rows) != sum(s['gt'] for s in actual['current_class_stats'].values())
             or not (hits | without) <= rows.keys()):
         raise ValueError(f'{arm} native held-out endpoint differs from archive')
     for key, record in rows.items():

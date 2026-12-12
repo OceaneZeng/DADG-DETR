@@ -27,7 +27,7 @@ UNKNOWN_LOG_MARGIN = .1
 UNKNOWN_RANK_CUTOFF = 50
 
 
-def pseudo_unknown_rank_loss(outputs, known_ids, pseudo, confidence):
+def pseudo_unknown_rank_loss(outputs, known_ids, pseudo, confidence, *, matched_labels=None):
     """Lift existing pseudo positives over the per-image focal top-50 boundary."""
     obj = F.logsigmoid(outputs['pred_objectness'].float())
     unknown = obj + F.logsigmoid(outputs['pred_novelty'].float())
@@ -37,9 +37,20 @@ def pseudo_unknown_rank_loss(outputs, known_ids, pseudo, confidence):
         cutoff = joint.topk(UNKNOWN_RANK_CUTOFF, dim=1).values[:, -1:]
         weights = confidence.detach().float() * pseudo
     gaps = (cutoff + UNKNOWN_LOG_MARGIN - unknown).relu()
-    return dict(loss_unknown_rank=(weights * gaps).sum() / weights.sum().clamp_min(1.),
-                unknown_rank_targets=pseudo.sum().float(),
-                unknown_rank_active=((gaps.detach() > 0) & (weights > 0)).sum().float())
+    losses = dict(loss_unknown_rank=(weights * gaps).sum() / weights.sum().clamp_min(1.),
+                  unknown_rank_targets=pseudo.sum().float(),
+                  unknown_rank_active=((gaps.detach() > 0) & (weights > 0)).sum().float())
+    if matched_labels is not None:
+        # Matched labels use absolute COCO columns. Ignore all unassigned queries.
+        positive = matched_labels >= 0
+        true_logits = outputs['pred_logits'].gather(-1, matched_labels.clamp_min(0)[..., None]).squeeze(-1)
+        true_score = obj + F.logsigmoid(true_logits.float())
+        known_gaps = (cutoff + UNKNOWN_LOG_MARGIN - true_score).relu()
+        count = positive.sum().float()
+        losses.update(loss_matched_rank=(known_gaps * positive).sum() / count.clamp_min(1.),
+                      matched_rank_targets=count,
+                      matched_rank_active=((known_gaps.detach() > 0) & positive).sum().float())
+    return losses
 
 
 def known_unknown_log_ratio(logits, novelty, labels, known_ids, scoring='hierarchical'):
@@ -376,6 +387,9 @@ class DiscoveryCriterion(nn.Module):
         self.supervise_small_box_quality = getattr(args, 'screen_small_box_quality_rank', False)
         self.coverage_rank = getattr(args, 'screen_coverage_rank', False)
         self.unknown_rank = getattr(args, 'screen_unknown_rank', False)
+        self.matched_rank = getattr(args, 'screen_matched_rank', False)
+        if self.matched_rank:
+            self.weight_dict['loss_matched_rank'] = UNKNOWN_RANK_WEIGHT
         if self.unknown_rank:
             self.weight_dict['loss_unknown_rank'] = UNKNOWN_RANK_WEIGHT
         if self.coverage_rank:
@@ -538,7 +552,11 @@ class DiscoveryCriterion(nn.Module):
                                              normalization=self.pseudo_normalization)
         if self.training and self.unknown_rank:
             # The miner has no pseudo positives before the EMA view is available.
-            losses.update(pseudo_unknown_rank_loss(outputs, self.known_ids, pseudo, confidence))
+            labels = None
+            if self.matched_rank:
+                labels = semantic if self.epoch >= self.warmup else torch.full_like(semantic, -1)
+            losses.update(pseudo_unknown_rank_loss(outputs, self.known_ids, pseudo, confidence,
+                                                   matched_labels=labels))
         if self.duplicate_rank_coef:
             rank_loss = outputs['pred_novelty'].new_zeros(())
             count = rank_loss
