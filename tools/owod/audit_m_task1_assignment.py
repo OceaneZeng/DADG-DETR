@@ -84,8 +84,11 @@ def cpu_result(result):
 
 
 @torch.inference_mode()
-def replay(model, args, label, record, arm, expected, archived=None):
-    proxy = archived is not None
+def replay(model, args, label, record, arm, expected, archived=None, *, coverage_trace=None):
+    proxy = archived is not None or coverage_trace is not None
+    if coverage_trace is not None:
+        from tools.owod.trace_m_task1_layer_coverage import summarize, trace_image
+        archived = {}
     known = args.owod_known_class_ids
     data = build_calibration_dataset(Path(args.owod_image_root), verified(record), args.lightweight)
     loader = DataLoader(data, batch_size=2, collate_fn=collate_fn)
@@ -113,6 +116,9 @@ def replay(model, args, label, record, arm, expected, archived=None):
                 before[image] = cpu_result(original[i])
                 anns = [a for a in data.coco.imgToAnns.get(image, [])
                         if a['category_id'] not in known and not a.get('difficult', 0)]
+                if coverage_trace is not None:
+                    trace_image(values, sizes[i], image, anns, known, coverage_trace, batch_index=i)
+                    archived.update({str(a['id']): coverage_trace[a['id']] for a in anns})
                 trace(anns, image, author_boxes(values['pred_boxes'][i], sizes[i]), scores[i],
                       original[i], result, archived, rows)
         if step == 1 or step % 128 == 0 or step == len(loader):
@@ -122,12 +128,15 @@ def replay(model, args, label, record, arm, expected, archived=None):
                                         include_current_stats=not proxy)
     ids = metrics.pop('matched_annotation_ids')
     if not proxy:
-        if metrics['known_ap50'] != expected['known_ap50']:
+        if expected is not None and metrics['known_ap50'] != expected['known_ap50']:
             raise ValueError('Known-only replay differs from the archived endpoint')
         return metrics, {i for k in known for i in ids[k]}
-    for field, value in expected['panels'][label].items():
-        if field != 'coverage' and metrics[field] != value:
-            raise ValueError(f'{arm} {label} {field} changed: {metrics[field]} vs {value}')
+    if coverage_trace is not None:
+        metrics['coverage'] = summarize(coverage_trace.values())
+    if expected is not None:
+        for field, value in expected['panels'][label].items():
+            if field != 'coverage' and metrics[field] != value:
+                raise ValueError(f'{arm} {label} {field} changed: {metrics[field]} vs {value}')
     native_ids = evaluate_author_benchmark(before, data.coco, known, [], known, spec,
                                            include_matched_ids=True)['matched_annotation_ids']
     native_hits, hits = set(native_ids[-1]), set(ids[-1])

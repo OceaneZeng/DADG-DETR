@@ -22,6 +22,24 @@ DISCOVERY_LOSS_VERSION = 7
 DISCOVERY_STABILITY_VERSION = 8
 DISCOVERY_BACKGROUND_VERSION = 9
 DUPLICATE_KNOWN_IOU = .7
+UNKNOWN_RANK_WEIGHT = .1
+UNKNOWN_LOG_MARGIN = .1
+UNKNOWN_RANK_CUTOFF = 50
+
+
+def pseudo_unknown_rank_loss(outputs, known_ids, pseudo, confidence):
+    """Lift existing pseudo positives over the per-image focal top-50 boundary."""
+    obj = F.logsigmoid(outputs['pred_objectness'].float())
+    unknown = obj + F.logsigmoid(outputs['pred_novelty'].float())
+    with torch.no_grad():
+        known = obj[..., None] + F.logsigmoid(outputs['pred_logits'][..., known_ids].float())
+        joint = torch.cat((known, unknown[..., None]), -1).flatten(1)
+        cutoff = joint.topk(UNKNOWN_RANK_CUTOFF, dim=1).values[:, -1:]
+        weights = confidence.detach().float() * pseudo
+    gaps = (cutoff + UNKNOWN_LOG_MARGIN - unknown).relu()
+    return dict(loss_unknown_rank=(weights * gaps).sum() / weights.sum().clamp_min(1.),
+                unknown_rank_targets=pseudo.sum().float(),
+                unknown_rank_active=((gaps.detach() > 0) & (weights > 0)).sum().float())
 
 
 def known_unknown_log_ratio(logits, novelty, labels, known_ids, scoring='hierarchical'):
@@ -357,6 +375,9 @@ class DiscoveryCriterion(nn.Module):
         self.supervise_small_box_extent = getattr(args, 'screen_small_box_extent', False)
         self.supervise_small_box_quality = getattr(args, 'screen_small_box_quality_rank', False)
         self.coverage_rank = getattr(args, 'screen_coverage_rank', False)
+        self.unknown_rank = getattr(args, 'screen_unknown_rank', False)
+        if self.unknown_rank:
+            self.weight_dict['loss_unknown_rank'] = UNKNOWN_RANK_WEIGHT
         if self.coverage_rank:
             from .instance_proposals import COVERAGE_RANK_WEIGHT
             self.weight_dict['loss_coverage_rank'] = COVERAGE_RANK_WEIGHT
@@ -515,6 +536,9 @@ class DiscoveryCriterion(nn.Module):
         losses['loss_unknown'] = balanced_bce(novelty, pseudo.float(),
                                              novelty_weights, contribution_scale,
                                              normalization=self.pseudo_normalization)
+        if self.training and self.unknown_rank:
+            # The miner has no pseudo positives before the EMA view is available.
+            losses.update(pseudo_unknown_rank_loss(outputs, self.known_ids, pseudo, confidence))
         if self.duplicate_rank_coef:
             rank_loss = outputs['pred_novelty'].new_zeros(())
             count = rank_loss

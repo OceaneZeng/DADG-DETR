@@ -165,6 +165,10 @@ def configure_run(args):
                              or getattr(args, 'screen_small_box_quality_rank', False))
     rank_scale = getattr(args, 'screen_rank_feature_grad_scale', 1.)
     detach_rank = getattr(args, 'screen_detach_rank_features', False)
+    if getattr(args, 'screen_unknown_rank', False) and (
+            not getattr(args, 'screen_coverage_rank', False) or args.discovery_scoring != 'focal'
+            or args.owod_recipe != 'ow-detr-paper' or args.num_queries != 100 or args.discovery_warmup != 1):
+        raise ValueError('Unknown rank requires the matched focal M Task 1 coverage screen')
     if not 0. <= rank_scale <= 1. or (detach_rank and rank_scale != 1.):
         raise ValueError('Use a rank feature gradient scale in [0, 1] or the legacy detach switch')
     if getattr(args, 'screen_coverage_rank', False):
@@ -614,6 +618,7 @@ def validate_checkpoint(args, checkpoint, resume=False):
                                ('screen_small_box_extent', False),
                                ('screen_small_box_quality_rank', False),
                                ('screen_coverage_rank', False),
+                               ('screen_unknown_rank', False),
                                ('screen_rank_feature_grad_scale', 1.),
                                ('screen_detach_rank_features', False)):
             if field == 'discovery_known_rank_coef' and (from_masked_finetune_parent or (

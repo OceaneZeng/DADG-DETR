@@ -37,8 +37,9 @@ def candidate_args(plan, output, device):
     return args
 
 
-def preflight(plan, output, identity):
-    args = candidate_args(plan, output, 'cpu')
+def preflight(plan, output, identity, *, args=None):
+    if args is None:
+        args = candidate_args(plan, output, 'cpu')
     screening = preflight_arm(plan, 'control', output, args=args)
     panels = preflight_panels(plan, output, screening)
     previous = read_json(verified(plan['previous_preflight']['receipt']))
@@ -131,8 +132,9 @@ def evaluate(plan, output, receipt, arm, checkpoint):
           flush=True)
     return report
 
-def train(plan, output, receipt):
-    args = candidate_args(plan, output, 'cuda')
+def train(plan, output, receipt, *, args=None):
+    if args is None:
+        args = candidate_args(plan, output, 'cuda')
     args.g1_6_4_identity = {key: receipt[key] for key in ('commit', 'plan_sha256', 'torch_version', 'screening')}
     directory = Path(args.output_dir)
     checkpoint = directory / 'checkpoint.pth'
@@ -144,7 +146,7 @@ def train(plan, output, receipt):
         del previous
         args.resume = str(checkpoint)
     if not complete.is_file():
-        print('G1-6-4 training coverage rank, bank disabled', flush=True)
+        print(f"{plan['roadmap_id']} training {directory.parent.name}, bank disabled", flush=True)
         train_detector(args)
     if read_json(complete)['last_epoch'] != 9 or not checkpoint.is_file():
         raise ValueError('Candidate did not complete round ten')
@@ -152,9 +154,13 @@ def train(plan, output, receipt):
         metrics = [json.loads(line) for line in stream]
     if [m['epoch'] for m in metrics] != list(range(10)):
         raise ValueError('Incomplete training metrics')
-    return checkpoint, dict(known_ap50=metrics[-1]['test_owod_known_ap50'],
-                            rank_active_by_epoch=[m['train_coverage_rank_active_unscaled'] for m in metrics],
-                            rank_loss_by_epoch=[m['train_loss_coverage_rank'] for m in metrics])
+    report = dict(known_ap50=metrics[-1]['test_owod_known_ap50'],
+                  rank_active_by_epoch=[m['train_coverage_rank_active_unscaled'] for m in metrics],
+                  rank_loss_by_epoch=[m['train_loss_coverage_rank'] for m in metrics])
+    if getattr(args, 'screen_unknown_rank', False):
+        for field in ('unknown_rank_active_unscaled', 'unknown_rank_targets_unscaled', 'loss_unknown_rank'):
+            report[field + '_by_epoch'] = [m['train_' + field] for m in metrics]
+    return checkpoint, report
 
 
 def compare(control, candidate, gates):
