@@ -59,8 +59,9 @@ def calibration_args(args, checkpoint, output, device):
             '--last-decoder-layers', str(args.graph_adapter_last_n), '--probe-rank', str(args.graph_adapter_rank)]
 
 
-def preflight_arm(plan, arm, output):
-    args = training_args(plan, arm, output, 'cpu')
+def preflight_arm(plan, arm, output, *, args=None):
+    if args is None:
+        args = training_args(plan, arm, output, 'cpu')
     configure_run(args)
     train, valid = (read_json(Path(path)) for path in (args.train_ann, args.val_ann))
     known = args.owod_known_class_ids

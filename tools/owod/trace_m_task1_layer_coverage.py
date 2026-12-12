@@ -70,14 +70,14 @@ def verify_trace(rows, misses, hits):
     )}
 
 
-def trace_image(values, size, image_id, annotations, known, rows):
+def trace_image(values, size, image_id, annotations, known, rows, *, batch_index=0):
     from tools.owod.run_s_task1_proposal_stages import stage_boxes
     from tools.owod.trace_m_task1_author_geometry import author_boxes
 
     targets = [ann for ann in annotations if ann['category_id'] not in known and not ann.get('difficult', 0)]
     if not targets:
         return
-    stages = stage_boxes(values, 0)
+    stages = stage_boxes(values, batch_index)
     boxes = {key: author_boxes(stages[key], size) for key in STAGES}
     for ann in targets:
         truth = np.asarray(ann['voc_bbox'])

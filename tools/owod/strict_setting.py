@@ -167,7 +167,13 @@ def configure_run(args):
     detach_rank = getattr(args, 'screen_detach_rank_features', False)
     if not 0. <= rank_scale <= 1. or (detach_rank and rank_scale != 1.):
         raise ValueError('Use a rank feature gradient scale in [0, 1] or the legacy detach switch')
-    if (detach_rank or rank_scale != 1.) and not getattr(args, 'screen_small_box_quality_rank', False):
+    if getattr(args, 'screen_coverage_rank', False):
+        if (not detach_rank or small_box_supervision or getattr(args, 'g1_6_bank', False)
+                or getattr(args, 'g1_5', False) or not args.owod_screening or not args.owod_manifest
+                or args.owod_stage != 0 or args.owod_phase != 'increment' or args.screen_author_eval
+                or instance_mode != 'matched' or not args.owod_discovery):
+            raise ValueError('Coverage ranking requires isolated Task 1 matched screening with detached features')
+    elif (detach_rank or rank_scale != 1.) and not getattr(args, 'screen_small_box_quality_rank', False):
         raise ValueError('Rank feature gradient scaling requires the auxiliary small-box ranking loss')
     if small_box_supervision and not (
             instance_mode != 'legacy' and args.owod_screening and args.owod_manifest
@@ -335,6 +341,8 @@ def configure_run(args):
     args.backbone_weights_sha256 = file_sha256(Path(args.backbone_weights)) if args.backbone_weights else None
     args.owod_evaluation = manifest['evaluation']
     args.owod_protocol = manifest['protocol']
+    if getattr(args, 'screen_coverage_rank', False) and args.owod_protocol != 'm-owodb':
+        raise ValueError('Coverage ranking is registered for M-OWODB only')
     args.owod_max_detections = 50 if (manifest['protocol'] == 's-owodb'
                                    or getattr(args, 'owod_recipe', None) == 'ow-detr-paper') else 100
     args.paper_comparable_protocol = True
@@ -605,6 +613,7 @@ def validate_checkpoint(args, checkpoint, resume=False):
                                ('discovery_saliency_match_count', False),
                                ('screen_small_box_extent', False),
                                ('screen_small_box_quality_rank', False),
+                               ('screen_coverage_rank', False),
                                ('screen_rank_feature_grad_scale', 1.),
                                ('screen_detach_rank_features', False)):
             if field == 'discovery_known_rank_coef' and (from_masked_finetune_parent or (

@@ -5,12 +5,14 @@ from torch import nn
 import torch.nn.functional as F
 from torchvision.ops import nms
 
-from util.box_ops import box_cxcywh_to_xyxy
+from util.box_ops import box_cxcywh_to_xyxy, box_iou
 from util.training_runtime import scale_gradient
 
 
 SMALL_BOX_EXTENT_WEIGHT = 0.1
 SMALL_BOX_QUALITY_WEIGHT = 0.1
+COVERAGE_RANK_WEIGHT = 0.1
+COVERAGE_RANK_MARGIN = 0.1
 
 
 def select_encoder_cells(boxes, valid_ids, scores, quota, shortlist_multiplier=12):
@@ -192,6 +194,40 @@ def small_box_extent_loss(gt, source_area, anchors, near, pred):
     expected = gt[target_ids[keep], 2:].float().clamp_min(1e-6)
     observed = pred[small, :4, 2:].reshape(-1, 2)[keep].float().clamp_min(1e-6)
     return F.smooth_l1_loss(observed.log(), expected.log(), reduction="sum")
+
+
+def coverage_rank_loss(state, targets):
+    """Lift one accurate dense cell per released medium object above the native shortlist cutoff."""
+    rank_logits = state['rank_logits']  # same scorer, detached features and geometry
+    loss = rank_logits.sum() * 0
+    eligible = 0
+    active = rank_logits.new_zeros(())
+    capacity = state['chosen'].shape[1] * InstanceProposals.shortlist_multiplier
+    for row, target in enumerate(targets):
+        with torch.no_grad():
+            area = target['source_box_area']
+            medium = target['source_ordinary'] & (area >= 32**2) & (area < 96**2)
+            gt = target['boxes'][medium]
+            if not len(gt):
+                continue
+            cells = torch.where(state['valid'][row])[0]
+            if len(cells) <= capacity:
+                continue
+            boxes = state['boxes'][row, cells]
+            iou, _ = box_iou(box_cxcywh_to_xyxy(gt.float()), box_cxcywh_to_xyxy(boxes.float()))
+            accurate = iou > .5
+            scores = state['logits'][row, cells]
+            cutoff = scores.topk(capacity).values[-1]
+            # Choose by native quality among hits so an already covered GT needs no second cell.
+            best = scores.expand_as(iou).masked_fill(~accurate, -torch.inf).argmax(1)
+            winners = cells[best[accurate.any(1)]]
+        gaps = (cutoff + COVERAGE_RANK_MARGIN - rank_logits[row, winners]).relu()
+        loss = loss + gaps.sum()
+        eligible += len(winners)
+        active += (gaps.detach() > 0).sum()
+    return dict(loss_coverage_rank=loss / max(1, eligible),
+                coverage_rank_targets=rank_logits.new_tensor(eligible),
+                coverage_rank_active=active)
 
 
 def geometry_losses(state, targets, *, supervise_extent=False, supervise_quality=False, category_weights=None,

@@ -356,6 +356,10 @@ class DiscoveryCriterion(nn.Module):
         self.train_instance_projection = getattr(args, 'owod_stage', 0) == 0
         self.supervise_small_box_extent = getattr(args, 'screen_small_box_extent', False)
         self.supervise_small_box_quality = getattr(args, 'screen_small_box_quality_rank', False)
+        self.coverage_rank = getattr(args, 'screen_coverage_rank', False)
+        if self.coverage_rank:
+            from .instance_proposals import COVERAGE_RANK_WEIGHT
+            self.weight_dict['loss_coverage_rank'] = COVERAGE_RANK_WEIGHT
         self.current_rank_classes = None
         if getattr(args, 'm_task2_positive_rank', False):
             if (not getattr(args, 'm_task2_rank_diagnostic_sha256', None) or args.owod_protocol != 'm-owodb'
@@ -425,15 +429,15 @@ class DiscoveryCriterion(nn.Module):
     def forward(self, outputs, targets):
         # Unknown GT in full evaluation annotations is never visible to losses.
         released = []
+        rank_metadata = self.training and (self.current_rank_classes is not None or self.coverage_rank)
         for target in targets:
             keep = torch.isin(target['labels'], target['labels'].new_tensor(self.known_ids))
             filtered = {**target, 'labels': target['labels'][keep], 'boxes': target['boxes'][keep]}
             if 'source_objects' in target:
                 filtered['source_objects'] = target['source_objects'][keep]
-            if self.supervise_small_box_extent or self.supervise_small_box_quality or (
-                    self.current_rank_classes is not None and self.training):
+            if self.supervise_small_box_extent or self.supervise_small_box_quality or rank_metadata:
                 filtered['source_box_area'] = target['source_box_area'][keep]
-            if self.current_rank_classes is not None and self.training:
+            if rank_metadata:
                 filtered['source_ordinary'] = target['source_ordinary'][keep]
             released.append(filtered)
         targets = released
@@ -586,6 +590,9 @@ class DiscoveryCriterion(nn.Module):
                                           supervise_quality=self.supervise_small_box_quality and self.training,
                                           category_weights=self.geometry_category_weights if self.training else None,
                                           current_rank_classes=self.current_rank_classes if self.training else None))
+            if self.training and self.coverage_rank:
+                from .instance_proposals import coverage_rank_loss
+                losses.update(coverage_rank_loss(outputs['geometry'], targets))
             if len(labels):
                 from .instance_transfer import paired_iou
                 gt_boxes = torch.cat([t['boxes'][g] for t, (_,g) in zip(targets, indices)])
