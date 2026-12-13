@@ -27,7 +27,8 @@ UNKNOWN_LOG_MARGIN = .1
 UNKNOWN_RANK_CUTOFF = 50
 
 
-def pseudo_unknown_rank_loss(outputs, known_ids, pseudo, confidence, *, matched_labels=None):
+def pseudo_unknown_rank_loss(outputs, known_ids, pseudo, confidence, *, matched_labels=None,
+                             detach_matched_objectness=False):
     """Lift existing pseudo positives over the per-image focal top-50 boundary."""
     obj = F.logsigmoid(outputs['pred_objectness'].float())
     unknown = obj + F.logsigmoid(outputs['pred_novelty'].float())
@@ -44,7 +45,10 @@ def pseudo_unknown_rank_loss(outputs, known_ids, pseudo, confidence, *, matched_
         # Matched labels use absolute COCO columns. Ignore all unassigned queries.
         positive = matched_labels >= 0
         true_logits = outputs['pred_logits'].gather(-1, matched_labels.clamp_min(0)[..., None]).squeeze(-1)
-        true_score = obj + F.logsigmoid(true_logits.float())
+        # G1-6-7 keeps the joint decision boundary and forward scores. Only the
+        # matched auxiliary loses its direct gradient to shared objectness.
+        matched_obj = obj.detach() if detach_matched_objectness else obj
+        true_score = matched_obj + F.logsigmoid(true_logits.float())
         known_gaps = (cutoff + UNKNOWN_LOG_MARGIN - true_score).relu()
         count = positive.sum().float()
         losses.update(loss_matched_rank=(known_gaps * positive).sum() / count.clamp_min(1.),
@@ -388,6 +392,7 @@ class DiscoveryCriterion(nn.Module):
         self.coverage_rank = getattr(args, 'screen_coverage_rank', False)
         self.unknown_rank = getattr(args, 'screen_unknown_rank', False)
         self.matched_rank = getattr(args, 'screen_matched_rank', False)
+        self.detach_matched_objectness = getattr(args, 'screen_detach_matched_objectness', False)
         if self.matched_rank:
             self.weight_dict['loss_matched_rank'] = UNKNOWN_RANK_WEIGHT
         if self.unknown_rank:
@@ -555,8 +560,9 @@ class DiscoveryCriterion(nn.Module):
             labels = None
             if self.matched_rank:
                 labels = semantic if self.epoch >= self.warmup else torch.full_like(semantic, -1)
-            losses.update(pseudo_unknown_rank_loss(outputs, self.known_ids, pseudo, confidence,
-                                                   matched_labels=labels))
+            losses.update(pseudo_unknown_rank_loss(
+                outputs, self.known_ids, pseudo, confidence, matched_labels=labels,
+                detach_matched_objectness=self.detach_matched_objectness))
         if self.duplicate_rank_coef:
             rank_loss = outputs['pred_novelty'].new_zeros(())
             count = rank_loss
