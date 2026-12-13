@@ -419,6 +419,13 @@ class DiscoveryCriterion(nn.Module):
             for category, value in weights.items():
                 category_weights[category] = value
         self.register_buffer('geometry_category_weights', category_weights, persistent=False)
+        size_weights = getattr(args, 'screen_proposal_size_weights', None)
+        if size_weights is not None:
+            if (category_weights is not None or not self.coverage_rank or len(size_weights) != 3
+                    or any(not math.isfinite(w) or w <= 0 for w in size_weights)):
+                raise ValueError('Expected three positive size weights in an isolated proposal screen')
+            size_weights = torch.tensor(size_weights, dtype=torch.float32)
+        self.register_buffer('proposal_size_weights', size_weights, persistent=False)
         if self.instance_mode != 'legacy':
             from .instance_transfer import SETTINGS
             self.weight_dict.update(loss_geometry=1., loss_instance_class=.2,
@@ -637,6 +644,7 @@ class DiscoveryCriterion(nn.Module):
                                           supervise_extent=self.supervise_small_box_extent,
                                           supervise_quality=self.supervise_small_box_quality and self.training,
                                           category_weights=self.geometry_category_weights if self.training else None,
+                                          size_weights=self.proposal_size_weights if self.training else None,
                                           current_rank_classes=self.current_rank_classes if self.training else None))
             if self.training and self.coverage_rank:
                 from .instance_proposals import coverage_rank_loss

@@ -1,6 +1,7 @@
-"""G1-6-5/6/7. Compare training gradients at the joint top-50 cutoff in sealed M Task 1."""
+"""Compare discovery ranking and proposal supervision on sealed M Task 1 panels."""
 
 from argparse import ArgumentParser
+import math
 import os
 from pathlib import Path
 import subprocess
@@ -24,16 +25,44 @@ from tools.owod.strict_setting import configure_run
 from tools.owod.trace_m_task1_unknown_misses import sealed_panels
 
 
-ARMS = {'G1-6-5': 'unknown_rank', 'G1-6-6': 'joint_rank', 'G1-6-7': 'class_margin'}
+ARMS = {'G1-6-5': 'unknown_rank', 'G1-6-6': 'joint_rank', 'G1-6-7': 'class_margin',
+        'G1-6-8': 'proposal_balance'}
+
+
+def proposal_size_weights(plan):
+    """Normalize over ordinary released training instances before augmentation."""
+    fit = read_json(verified(plan['fit']))
+    dims = {im['id']: (im['width'], im['height']) for im in fit['images']}
+    counts = [0, 0, 0]
+    for ann in fit['annotations']:
+        if ann.get('iscrowd') or ann.get('ignore') or ann.get('difficult'):
+            continue
+        if ann['category_id'] not in plan['active_classes']:
+            raise ValueError('Unexpected unreleased category in proposal fit')
+        width, height = dims[ann['image_id']]
+        x, y, w, h = ann['bbox']
+        if max(x, 0) >= min(x + w, width) or max(y, 0) >= min(y + h, height):
+            continue
+        counts[int(w * h >= 32**2) + int(w * h >= 96**2)] += 1
+    balance = plan['proposal_size_balance']
+    if counts != balance['counts'] or min(counts) <= 0:
+        raise ValueError('Changed training-source size counts')
+    scale = sum(counts) / sum(math.sqrt(n) for n in counts)
+    weights = [scale / math.sqrt(n) for n in counts]
+    if weights != balance['weights']:
+        raise ValueError('Changed proposal size weights')
+    return weights
 
 
 def rank_args(plan, output, device):
     args = candidate_args(plan, output, device)
     arm = ARMS[plan['roadmap_id']]
-    if arm in ('joint_rank', 'class_margin'):
+    if arm != 'unknown_rank':
         args.screen_matched_rank = True
-    if arm == 'class_margin':
+    if arm in ('class_margin', 'proposal_balance'):
         args.screen_detach_matched_objectness = True
+    if arm == 'proposal_balance':
+        args.screen_proposal_size_weights = proposal_size_weights(plan)
     args.output_dir = str(output / arm / 'increment')
     args.screen_unknown_rank = True
     return args
@@ -59,7 +88,8 @@ def references(plan):
             if any(v != audit[arm][label][k] for k, v in panel.items() if k != 'coverage'):
                 raise ValueError(f'Proxy replay mismatch: {arm}/{label}')
             verified(plan['audit_rows'][arm][label])
-    if plan['roadmap_id'] in ('G1-6-6', 'G1-6-7'):
+    candidate = ARMS[plan['roadmap_id']]
+    if candidate != 'unknown_rank':
         matched = plan['matched_rank']
         previous = read_json(verified(plan['previous_arm_plan']))
         endpoint = read_json(verified(plan['previous_arm_comparison']))
@@ -74,7 +104,7 @@ def references(plan):
         for record in plan['audit_rows']['unknown_rank'].values():
             verified(record)
         baseline['unknown_rank'] = endpoint['unknown_rank']
-    if plan['roadmap_id'] == 'G1-6-7':
+    if candidate in ('class_margin', 'proposal_balance'):
         joint = read_json(verified(plan['joint_arm_plan']))
         result = read_json(verified(plan['joint_arm_comparison']))
         if (joint['roadmap_id'] != 'G1-6-6' or result['commit'] != joint['commit']
@@ -89,6 +119,19 @@ def references(plan):
         for record in plan['audit_rows']['joint_rank'].values():
             verified(record)
         baseline['joint_rank'] = result['joint_rank']
+    if candidate == 'proposal_balance':
+        direct = read_json(verified(plan['class_arm_plan']))
+        reference = read_json(verified(plan['class_arm_comparison']))
+        if (direct['roadmap_id'] != 'G1-6-7' or reference['commit'] != direct['commit']
+                or reference['plan_sha256'] != plan['class_arm_plan']['sha256']
+                or reference['run_id'] != direct['run_id'] or reference['joint_rank'] != baseline['joint_rank']
+                or reference['class_margin']['batch_size'] != 2 or reference['arm_endpoint_round'] != 10
+                or any(plan[k] != direct[k] for k in (*fixed, 'unknown_rank', 'matched_rank',
+                                                       'joint_arm_plan', 'joint_arm_comparison'))):
+            raise ValueError('Changed G1-6-7 class-margin reference')
+        for record in plan['audit_rows']['class_margin'].values():
+            verified(record)
+        baseline['class_margin'] = reference['class_margin']
     return baseline
 
 
@@ -102,7 +145,7 @@ def evaluate(plan, output, receipt, checkpoint):
         raise ValueError('Changed selector')
     name = ARMS[plan['roadmap_id']]
     directory = output / name
-    if name in ('joint_rank', 'class_margin'):
+    if name != 'unknown_rank':
         from tools.owod.audit_m_task1_known_admission import replay as known_replay
         from tools.owod.gnn_calibration import build_calibration_dataset
         data = build_calibration_dataset(Path(args.owod_image_root), verified(plan['known_holdout']), args.lightweight)
@@ -177,7 +220,7 @@ def main():
         candidate = evaluate(plan, output, receipt, checkpoint)
         control, coverage = baseline['control'], baseline['coverage']
         result = compare(control, candidate, plan['gates'])
-        for prior in ('unknown_rank', 'joint_rank'):
+        for prior in ('unknown_rank', 'joint_rank', 'class_margin'):
             if prior in baseline:
                 result[prior] = baseline[prior]
                 result[f'deltas_vs_{prior}'] = compare(baseline[prior], candidate, plan['gates'])['deltas']

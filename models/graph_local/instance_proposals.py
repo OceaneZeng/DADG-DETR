@@ -231,7 +231,7 @@ def coverage_rank_loss(state, targets):
 
 
 def geometry_losses(state, targets, *, supervise_extent=False, supervise_quality=False, category_weights=None,
-                    current_rank_classes=None):
+                    current_rank_classes=None, size_weights=None):
     # Only released boxes supervise geometry. Sample close and offset anchors for quality.
     loss = state["boxes"].sum() * 0 + state["logits"].sum() * 0
     extent_loss = state["boxes"].new_zeros(())
@@ -256,10 +256,17 @@ def geometry_losses(state, targets, *, supervise_extent=False, supervise_quality
         )
         iou = inter / (pred.detach()[..., 2:].prod(-1) + gt[:, None, 2:].prod(-1) - inter).clamp_min(1e-8)
         quality = F.binary_cross_entropy_with_logits(state["logits"][row, near], iou, reduction="none").mean(-1)
-        if category_weights is None:
+        if size_weights is None and category_weights is None:
             loss = loss + F.l1_loss(pred[:, :1], gt[:, None], reduction="sum") + quality.sum()
         else:
-            weights = category_weights[target["labels"]].to(quality)
+            if size_weights is not None:
+                # Use pre-augmentation area, retaining the original GT count denominator.
+                area = target['source_box_area']
+                bucket = (area >= 32**2).long() + (area >= 96**2).long()
+                weights = torch.where(target['source_ordinary'], size_weights[bucket].to(quality),
+                                      torch.ones_like(quality))
+            else:
+                weights = category_weights[target["labels"]].to(quality)
             regression = F.l1_loss(pred[:, 0], gt, reduction="none").sum(-1)
             loss = loss + (weights * regression).sum() + (weights * quality).sum()
         if supervise_extent:
