@@ -165,6 +165,9 @@ def configure_run(args):
                              or getattr(args, 'screen_small_box_quality_rank', False))
     rank_scale = getattr(args, 'screen_rank_feature_grad_scale', 1.)
     detach_rank = getattr(args, 'screen_detach_rank_features', False)
+    if (getattr(args, 'screen_isolate_proposal_balance', False)
+            and getattr(args, 'screen_proposal_size_weights', None) is None):
+        raise ValueError('Proposal gradient isolation requires the fixed size weights')
     if (getattr(args, 'screen_proposal_size_weights', None) is not None
             and not getattr(args, 'screen_detach_matched_objectness', False)):
         raise ValueError('Proposal size balance requires the isolated matched-class screen')
@@ -629,6 +632,7 @@ def validate_checkpoint(args, checkpoint, resume=False):
                                ('screen_matched_rank', False),
                                ('screen_detach_matched_objectness', False),
                                ('screen_proposal_size_weights', None),
+                               ('screen_isolate_proposal_balance', False),
                                ('screen_rank_feature_grad_scale', 1.),
                                ('screen_detach_rank_features', False)):
             if field == 'discovery_known_rank_coef' and (from_masked_finetune_parent or (

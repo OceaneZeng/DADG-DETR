@@ -159,7 +159,8 @@ class DiscoveryDetector(nn.Module):
                 rank_grad_scale = (0. if getattr(args, 'screen_detach_rank_features', False)
                                    else getattr(args, 'screen_rank_feature_grad_scale', 1.))
                 detector.transformer.instance_proposals = InstanceProposals(
-                    args.hidden_dim, rank_feature_grad_scale=rank_grad_scale)
+                    args.hidden_dim, rank_feature_grad_scale=rank_grad_scale,
+                    isolate_size_balance=getattr(args, 'screen_isolate_proposal_balance', False))
                 self.instance_projection = nn.Linear(args.hidden_dim, SETTINGS['projection_dim'])
                 self.instance_classes = nn.Linear(SETTINGS['projection_dim'], args.num_classes)
             self.transfer_enabled = False

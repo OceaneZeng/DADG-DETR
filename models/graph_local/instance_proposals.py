@@ -24,8 +24,11 @@ def select_encoder_cells(boxes, valid_ids, scores, quota, shortlist_multiplier=1
 class InstanceProposals(nn.Module):
     shortlist_multiplier = 12
 
-    def __init__(self, dim, *, rank_feature_grad_scale=1.):
+    def __init__(self, dim, *, rank_feature_grad_scale=1., isolate_size_balance=False):
         super().__init__()
+        if isolate_size_balance and rank_feature_grad_scale != 0.:
+            raise ValueError('Head-only size correction requires the detached quality scores')
+        self.isolate_size_balance = isolate_size_balance
         self.rank_feature_grad_scale = rank_feature_grad_scale
         self.rank_within_level = False
         self.match_encoder_counts = False
@@ -75,7 +78,8 @@ class InstanceProposals(nn.Module):
             anchors.append(torch.cat((xy, sides), -1))
         anchors = torch.cat(anchors, 1)
         valid = ~torch.cat([mask.flatten(1) for mask in masks], 1)
-        boxes = (torch.logit(anchors.clamp(0.001, 0.999)) + self.offset(memory)).sigmoid()
+        anchor_logits = torch.logit(anchors.clamp(0.001, 0.999))
+        boxes = (anchor_logits + self.offset(memory)).sigmoid()
         logits = self.logits(memory, boxes)
         from .instance_transfer import SETTINGS
 
@@ -121,6 +125,8 @@ class InstanceProposals(nn.Module):
             rank_features = (memory.detach() if self.rank_feature_grad_scale == 0.
                              else scale_gradient(memory, self.rank_feature_grad_scale))
             state["rank_logits"] = self.logits(rank_features, boxes)
+            if self.isolate_size_balance:
+                state["head_only_boxes"] = (anchor_logits + self.offset(memory.detach())).sigmoid()
         if self.match_encoder_counts:
             state["natural_counts"] = natural_counts
         return (
@@ -268,7 +274,16 @@ def geometry_losses(state, targets, *, supervise_extent=False, supervise_quality
             else:
                 weights = category_weights[target["labels"]].to(quality)
             regression = F.l1_loss(pred[:, 0], gt, reduction="none").sum(-1)
-            loss = loss + (weights * regression).sum() + (weights * quality).sum()
+            if "head_only_boxes" in state:
+                # L + (w - 1) L(stopgrad(memory)) preserves the weighted gradients
+                # at both proposal heads and the ordinary gradient at encoder memory.
+                head_pred = state["head_only_boxes"][row, near[:, 0]]
+                head_reg = F.l1_loss(head_pred, gt, reduction="none").sum(-1)
+                head_quality = F.binary_cross_entropy_with_logits(
+                    state["rank_logits"][row, near], iou, reduction="none").mean(-1)
+                loss = loss + regression.sum() + quality.sum() + ((weights - 1) * (head_reg + head_quality)).sum()
+            else:
+                loss = loss + (weights * regression).sum() + (weights * quality).sum()
         if supervise_extent:
             extent_loss = extent_loss + small_box_extent_loss(gt, target["source_box_area"], anchors, near, pred)
         if supervise_quality or rank_current:

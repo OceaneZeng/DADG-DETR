@@ -26,7 +26,7 @@ from tools.owod.trace_m_task1_unknown_misses import sealed_panels
 
 
 ARMS = {'G1-6-5': 'unknown_rank', 'G1-6-6': 'joint_rank', 'G1-6-7': 'class_margin',
-        'G1-6-8': 'proposal_balance'}
+        'G1-6-8': 'proposal_balance', 'G1-6-9': 'proposal_gradient'}
 
 
 def proposal_size_weights(plan):
@@ -59,10 +59,12 @@ def rank_args(plan, output, device):
     arm = ARMS[plan['roadmap_id']]
     if arm != 'unknown_rank':
         args.screen_matched_rank = True
-    if arm in ('class_margin', 'proposal_balance'):
+    if arm in ('class_margin', 'proposal_balance', 'proposal_gradient'):
         args.screen_detach_matched_objectness = True
-    if arm == 'proposal_balance':
+    if arm in ('proposal_balance', 'proposal_gradient'):
         args.screen_proposal_size_weights = proposal_size_weights(plan)
+    if arm == 'proposal_gradient':
+        args.screen_isolate_proposal_balance = True
     args.output_dir = str(output / arm / 'increment')
     args.screen_unknown_rank = True
     return args
@@ -104,7 +106,7 @@ def references(plan):
         for record in plan['audit_rows']['unknown_rank'].values():
             verified(record)
         baseline['unknown_rank'] = endpoint['unknown_rank']
-    if candidate in ('class_margin', 'proposal_balance'):
+    if candidate in ('class_margin', 'proposal_balance', 'proposal_gradient'):
         joint = read_json(verified(plan['joint_arm_plan']))
         result = read_json(verified(plan['joint_arm_comparison']))
         if (joint['roadmap_id'] != 'G1-6-6' or result['commit'] != joint['commit']
@@ -119,7 +121,7 @@ def references(plan):
         for record in plan['audit_rows']['joint_rank'].values():
             verified(record)
         baseline['joint_rank'] = result['joint_rank']
-    if candidate == 'proposal_balance':
+    if candidate in ('proposal_balance', 'proposal_gradient'):
         direct = read_json(verified(plan['class_arm_plan']))
         reference = read_json(verified(plan['class_arm_comparison']))
         if (direct['roadmap_id'] != 'G1-6-7' or reference['commit'] != direct['commit']
@@ -132,6 +134,21 @@ def references(plan):
         for record in plan['audit_rows']['class_margin'].values():
             verified(record)
         baseline['class_margin'] = reference['class_margin']
+    if candidate == 'proposal_gradient':
+        direct = read_json(verified(plan['balance_arm_plan']))
+        reference = read_json(verified(plan['balance_arm_comparison']))
+        if (direct['roadmap_id'] != 'G1-6-8' or reference['commit'] != direct['commit']
+                or reference['plan_sha256'] != plan['balance_arm_plan']['sha256']
+                or reference['run_id'] != direct['run_id'] or reference['class_margin'] != baseline['class_margin']
+                or reference['proposal_balance']['batch_size'] != 2 or reference['arm_endpoint_round'] != 10
+                or plan['proposal_gradient']['heads_only'] is not True
+                or any(plan[k] != direct[k] for k in (*fixed, 'unknown_rank', 'matched_rank',
+                                                       'class_arm_plan', 'class_arm_comparison',
+                                                       'proposal_size_balance'))):
+            raise ValueError('Changed G1-6-8 proposal balance reference or gradient isolation')
+        for record in plan['audit_rows']['proposal_balance'].values():
+            verified(record)
+        baseline['proposal_balance'] = reference['proposal_balance']
     return baseline
 
 
@@ -220,7 +237,7 @@ def main():
         candidate = evaluate(plan, output, receipt, checkpoint)
         control, coverage = baseline['control'], baseline['coverage']
         result = compare(control, candidate, plan['gates'])
-        for prior in ('unknown_rank', 'joint_rank', 'class_margin'):
+        for prior in ('unknown_rank', 'joint_rank', 'class_margin', 'proposal_balance'):
             if prior in baseline:
                 result[prior] = baseline[prior]
                 result[f'deltas_vs_{prior}'] = compare(baseline[prior], candidate, plan['gates'])['deltas']
