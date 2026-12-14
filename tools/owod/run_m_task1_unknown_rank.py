@@ -10,7 +10,9 @@ from filelock import FileLock
 import torch
 
 from models.graph_local.discovery import UNKNOWN_LOG_MARGIN, UNKNOWN_RANK_CUTOFF, UNKNOWN_RANK_WEIGHT
-from models.graph_local.instance_proposals import COVERAGE_RANK_MARGIN, COVERAGE_RANK_WEIGHT
+from models.graph_local.instance_proposals import (
+    COVERAGE_RANK_MARGIN, COVERAGE_RANK_WEIGHT, LEVEL_ALIGNMENT_IOU, LEVEL_ALIGNMENT_WEIGHT,
+)
 from models.ops.functions.ms_deform_attn_func import MSDA
 from tools.owod.audit_m_task1_assignment import reconcile, replay
 from tools.owod.gnn_calibration import load_detector
@@ -26,7 +28,7 @@ from tools.owod.trace_m_task1_unknown_misses import sealed_panels
 
 
 ARMS = {'G1-6-5': 'unknown_rank', 'G1-6-6': 'joint_rank', 'G1-6-7': 'class_margin',
-        'G1-6-8': 'proposal_balance', 'G1-6-9': 'proposal_gradient'}
+        'G1-6-8': 'proposal_balance', 'G1-6-9': 'proposal_gradient', 'G1-6-10': 'level_alignment'}
 
 
 def proposal_size_weights(plan):
@@ -59,12 +61,14 @@ def rank_args(plan, output, device):
     arm = ARMS[plan['roadmap_id']]
     if arm != 'unknown_rank':
         args.screen_matched_rank = True
-    if arm in ('class_margin', 'proposal_balance', 'proposal_gradient'):
+    if arm in ('class_margin', 'proposal_balance', 'proposal_gradient', 'level_alignment'):
         args.screen_detach_matched_objectness = True
-    if arm in ('proposal_balance', 'proposal_gradient'):
+    if arm in ('proposal_balance', 'proposal_gradient', 'level_alignment'):
         args.screen_proposal_size_weights = proposal_size_weights(plan)
-    if arm == 'proposal_gradient':
+    if arm in ('proposal_gradient', 'level_alignment'):
         args.screen_isolate_proposal_balance = True
+    if arm == 'level_alignment':
+        args.screen_level_alignment = True
     args.output_dir = str(output / arm / 'increment')
     args.screen_unknown_rank = True
     return args
@@ -106,7 +110,7 @@ def references(plan):
         for record in plan['audit_rows']['unknown_rank'].values():
             verified(record)
         baseline['unknown_rank'] = endpoint['unknown_rank']
-    if candidate in ('class_margin', 'proposal_balance', 'proposal_gradient'):
+    if candidate in ('class_margin', 'proposal_balance', 'proposal_gradient', 'level_alignment'):
         joint = read_json(verified(plan['joint_arm_plan']))
         result = read_json(verified(plan['joint_arm_comparison']))
         if (joint['roadmap_id'] != 'G1-6-6' or result['commit'] != joint['commit']
@@ -121,7 +125,7 @@ def references(plan):
         for record in plan['audit_rows']['joint_rank'].values():
             verified(record)
         baseline['joint_rank'] = result['joint_rank']
-    if candidate in ('proposal_balance', 'proposal_gradient'):
+    if candidate in ('proposal_balance', 'proposal_gradient', 'level_alignment'):
         direct = read_json(verified(plan['class_arm_plan']))
         reference = read_json(verified(plan['class_arm_comparison']))
         if (direct['roadmap_id'] != 'G1-6-7' or reference['commit'] != direct['commit']
@@ -134,7 +138,7 @@ def references(plan):
         for record in plan['audit_rows']['class_margin'].values():
             verified(record)
         baseline['class_margin'] = reference['class_margin']
-    if candidate == 'proposal_gradient':
+    if candidate in ('proposal_gradient', 'level_alignment'):
         direct = read_json(verified(plan['balance_arm_plan']))
         reference = read_json(verified(plan['balance_arm_comparison']))
         if (direct['roadmap_id'] != 'G1-6-8' or reference['commit'] != direct['commit']
@@ -149,6 +153,31 @@ def references(plan):
         for record in plan['audit_rows']['proposal_balance'].values():
             verified(record)
         baseline['proposal_balance'] = reference['proposal_balance']
+    if candidate == 'level_alignment':
+        direct = read_json(verified(plan['gradient_arm_plan']))
+        reference = read_json(verified(plan['gradient_arm_comparison']))
+        factors = read_json(verified(plan['score_factor_comparison']))
+        align = plan['level_alignment']
+        if (direct['roadmap_id'] != 'G1-6-9' or reference['commit'] != direct['commit']
+                or reference['plan_sha256'] != plan['gradient_arm_plan']['sha256']
+                or reference['run_id'] != direct['run_id']
+                or reference['proposal_balance'] != baseline['proposal_balance']
+                or reference['proposal_gradient']['batch_size'] != 2 or reference['arm_endpoint_round'] != 10
+                or any(plan[k] != direct[k] for k in (*fixed, 'unknown_rank', 'matched_rank',
+                                                       'balance_arm_plan', 'balance_arm_comparison',
+                                                       'proposal_size_balance', 'proposal_gradient'))
+                or (align['weight'], align['iou_threshold']) != (LEVEL_ALIGNMENT_WEIGHT, LEVEL_ALIGNMENT_IOU)
+                or factors['run_id'] != plan['score_factor_run_id'] or factors['optimizer_updates'] != 0
+                or factors['author_test_evaluations'] != 0 or factors['batch_size'] != 2
+                or plan['diagnostic_decision'] != 'mixed_or_unreliable'):
+            raise ValueError('Changed proposal-gradient reference, paired replay or level alignment')
+        for label, record in plan['audit_rows']['proposal_gradient'].items():
+            verified(record)
+            for arm in ('proposal_balance', 'proposal_gradient'):
+                expected = reference[arm]['panels'][label]
+                if factors[arm]['panels'][label] != {k: v for k, v in expected.items() if k != 'coverage'}:
+                    raise ValueError('Paired score audit does not match the archived metrics')
+        baseline['proposal_gradient'] = reference['proposal_gradient']
     return baseline
 
 
@@ -237,7 +266,7 @@ def main():
         candidate = evaluate(plan, output, receipt, checkpoint)
         control, coverage = baseline['control'], baseline['coverage']
         result = compare(control, candidate, plan['gates'])
-        for prior in ('unknown_rank', 'joint_rank', 'class_margin', 'proposal_balance'):
+        for prior in ('unknown_rank', 'joint_rank', 'class_margin', 'proposal_balance', 'proposal_gradient'):
             if prior in baseline:
                 result[prior] = baseline[prior]
                 result[f'deltas_vs_{prior}'] = compare(baseline[prior], candidate, plan['gates'])['deltas']

@@ -13,6 +13,8 @@ SMALL_BOX_EXTENT_WEIGHT = 0.1
 SMALL_BOX_QUALITY_WEIGHT = 0.1
 COVERAGE_RANK_WEIGHT = 0.1
 COVERAGE_RANK_MARGIN = 0.1
+LEVEL_ALIGNMENT_WEIGHT = 0.1
+LEVEL_ALIGNMENT_IOU = 0.5
 
 
 def select_encoder_cells(boxes, valid_ids, scores, quota, shortlist_multiplier=12):
@@ -234,6 +236,59 @@ def coverage_rank_loss(state, targets):
     return dict(loss_coverage_rank=loss / max(1, eligible),
                 coverage_rank_targets=rank_logits.new_tensor(eligible),
                 coverage_rank_active=active)
+
+
+@torch.no_grad()
+def level_representatives(state, row, target):
+    """Select one accurate cell and one local rival per object and feature level."""
+    gt = box_cxcywh_to_xyxy(target['boxes'].float())
+    boxes = state['boxes'][row].float()
+    overlap, _ = box_iou(gt, box_cxcywh_to_xyxy(boxes))
+    # Assign before filtering sizes so another released object's best cell
+    # cannot become a negative here. Padded cells never enter the lists.
+    owner = overlap.argmax(0)
+    ids = torch.where(target['source_ordinary'] & (target['source_box_area'] < 96**2))[0]
+    eligible = (owner[None] == ids[:, None]) & state['valid'][row][None]
+    overlap = overlap[ids]
+    center = boxes[None, :, :2]
+    inside = ((center >= gt[ids, None, :2]) & (center <= gt[ids, None, 2:])).all(-1)
+    positive = eligible & (overlap > LEVEL_ALIGNMENT_IOU)
+    rival = eligible & inside & (overlap > 0) & (overlap <= LEVEL_ALIGNMENT_IOU)
+    quality = state['logits'][row].expand_as(overlap)
+    values = torch.stack((overlap.masked_fill(~positive, -torch.inf),
+                          quality.masked_fill(~rival, -torch.inf)))
+    indices, present = [], []
+    offset = 0
+    for mask in state['masks']:
+        end = offset + mask[row].numel()
+        best, index = values[:, :, offset:end].max(-1)
+        indices.append(index + offset)
+        present.append(best > -torch.inf)
+        offset = end
+    return torch.stack(indices, -1), torch.stack(present, -1)
+
+
+def level_alignment_loss(state, targets):
+    """Maximize the share of native quality mass assigned to well-localized cells."""
+    logits = state['rank_logits']
+    loss = logits.sum() * 0
+    supported = logits.new_zeros(())
+    active = logits.new_zeros(())
+    for row, target in enumerate(targets):
+        if not len(target['boxes']):
+            continue
+        indices, present = level_representatives(state, row, target)
+        has_positive, has_rival = present.any(-1)
+        supported += has_positive.sum()
+        use = has_positive & has_rival
+        active += use.sum()
+        # Limit the gradient to the existing detached-feature quality scorer.
+        scores = logits[row, indices[:, use]].float().masked_fill(~present[:, use], -torch.inf)
+        log_all = scores.transpose(0, 1).flatten(1).logsumexp(1)
+        log_positive = scores[0].logsumexp(1)
+        loss = loss + (log_all - log_positive).sum()
+    return dict(loss_level_alignment=loss / active.clamp_min(1),
+                level_alignment_supported=supported, level_alignment_active=active)
 
 
 def geometry_losses(state, targets, *, supervise_extent=False, supervise_quality=False, category_weights=None,
