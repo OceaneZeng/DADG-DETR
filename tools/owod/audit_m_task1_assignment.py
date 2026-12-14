@@ -84,7 +84,8 @@ def cpu_result(result):
 
 
 @torch.inference_mode()
-def replay(model, args, label, record, arm, expected, archived=None, *, coverage_trace=None):
+def replay(model, args, label, record, arm, expected, archived=None, *, coverage_trace=None,
+           observe_batch=None):
     proxy = archived is not None or coverage_trace is not None
     if coverage_trace is not None:
         from tools.owod.trace_m_task1_layer_coverage import summarize, trace_image
@@ -104,11 +105,14 @@ def replay(model, args, label, record, arm, expected, archived=None, *, coverage
     predictions, before, rows = {}, {}, {}
     for step, (samples, targets) in enumerate(loader, 1):
         sizes = torch.stack([target['orig_size'] for target in targets]).cuda()
-        values = model(samples.to('cuda'))
+        samples = samples.to('cuda')
+        values = model(samples)
         if proxy:
             original = native(values, sizes, include_top_indices=True)
             scores = native.candidate_scores(values)[0].cpu().numpy()
         results = post(values, sizes, include_top_indices=True)
+        if proxy and observe_batch is not None:
+            observe_batch(samples, targets, values, scores, original)
         for i, (target, result) in enumerate(zip(targets, results, strict=True)):
             image = int(target['image_id'])
             predictions[image] = cpu_result(result)
