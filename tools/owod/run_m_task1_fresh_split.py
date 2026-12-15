@@ -222,10 +222,38 @@ def evaluate(plan, output, receipt, arm, checkpoint, training):
     return record
 
 
+def control_dispatch(cli, output, plan, commit):
+    """Validate a separately pinned device for the as-yet untrained control."""
+    path = output / 'control-dispatch.json'
+    if not cli.control_dispatch_sha256:
+        if path.exists() or commit != plan['commit'] or os.environ.get('CUDA_VISIBLE_DEVICES') != plan['gpu_uuid']:
+            raise ValueError('Changed original source or device')
+        return None
+    if cli.arm != CONTROL or cli.preflight:
+        raise ValueError('A dispatch amendment can only run the control')
+    dispatch = read_json(verified(dict(path=path, sha256=cli.control_dispatch_sha256)))
+    amendment = read_json(verified(dispatch['roadmap']))
+    task, = (task for task in amendment['ordered_tasks'] if task.get('run_id') == plan['run_id'])
+    policy = task['execution_addendum']
+    if (dispatch['run_id'] != plan['run_id'] or dispatch['arm'] != CONTROL
+            or dispatch['plan_sha256'] != cli.plan_sha256 or dispatch['commit'] != commit
+            or dispatch['preflight_sha256'] != file_sha256(output / 'preflight.json')
+            or dispatch['candidate_endpoint_sha256'] != file_sha256(output / CANDIDATE / 'endpoint.json')
+            or policy['evidence']['candidate_plan_sha256'] != cli.plan_sha256
+            or policy['evidence']['candidate_commit'] != plan['commit']
+            or policy['evidence']['candidate_uuid'] != plan['gpu_uuid']
+            or task['design'] != plan['design'] or dispatch['gpu_uuid'] not in policy['allowed_in_order']
+            or dispatch['gpu_uuid'] != os.environ.get('CUDA_VISIBLE_DEVICES')
+            or torch.cuda.device_count() != 1 or torch.cuda.get_device_name(0) != 'NVIDIA GeForce RTX 3090'):
+        raise ValueError('Changed control dispatch, candidate or hardware')
+    return dispatch
+
+
 def main():
     parser = ArgumentParser(description=__doc__)
     parser.add_argument('--plan', type=Path, required=True)
     parser.add_argument('--plan-sha256', required=True)
+    parser.add_argument('--control-dispatch-sha256')
     parser.add_argument('--output', type=Path, required=True)
     mode = parser.add_mutually_exclusive_group(required=True)
     mode.add_argument('--preflight', action='store_true')
@@ -234,16 +262,16 @@ def main():
     plan = read_json(verified(dict(path=cli.plan, sha256=cli.plan_sha256)))
     output = cli.output.resolve()
     commit = subprocess.check_output(['git', 'rev-parse', 'HEAD'], text=True).strip()
-    if (plan['commit'] != commit or plan['run_id'] != output.name or plan['roadmap_id'] != 'G1-6-10r'
+    if (plan['run_id'] != output.name or plan['roadmap_id'] != 'G1-6-10r'
             or (plan['protocol'], plan['task'], plan['formal'], plan['author_test_evaluations'],
                 plan['instance_mode']) != ('m-owodb', 1, False, 0, 'matched')
-            or plan['budget'] != dict(batch=2, epochs=10, seed=42, steps_per_arm=74480)
-            or plan['gpu_uuid'] != os.environ.get('CUDA_VISIBLE_DEVICES')):
-        raise ValueError('Changed source, device or training budget')
-    identity = dict(commit=commit, plan_sha256=cli.plan_sha256, torch_version=str(torch.__version__))
+            or plan['budget'] != dict(batch=2, epochs=10, seed=42, steps_per_arm=74480)):
+        raise ValueError('Changed run, protocol or training budget')
+    identity = dict(commit=plan['commit'], plan_sha256=cli.plan_sha256, torch_version=str(torch.__version__))
     with FileLock(str(output / 'screen.lock'), timeout=0):
         if (output / 'comparison.json').exists():
             raise ValueError('Refusing to repeat a completed comparison')
+        dispatch = control_dispatch(cli, output, plan, commit)
         panels = locked_sources(plan)
         if cli.preflight:
             preflight(plan, output, identity, panels)
@@ -270,13 +298,21 @@ def main():
         if (key['arm'] != CANDIDATE or key['plan_sha256'] != cli.plan_sha256
                 or key['checkpoint_sha256'] != file_sha256(output / CANDIDATE / 'increment' / 'checkpoint.pth')):
             raise ValueError('Candidate does not belong to this pair')
+        gpu_uuid = plan['gpu_uuid']
+        if dispatch:
+            gpu_uuid = dispatch['gpu_uuid']
+            identity = dict(commit=commit, plan_sha256=cli.control_dispatch_sha256,
+                            torch_version=receipt['torch_version'], candidate_commit=plan['commit'],
+                            candidate_plan_sha256=cli.plan_sha256, candidate_gpu_uuid=plan['gpu_uuid'])
+            receipt = {**receipt, **identity}
+            pin_json(output / 'control-receipt.json', dict(identity, gpu_uuid=gpu_uuid))
         smoke()
         ckpt, stats = train_control(plan, output, receipt)
         control = evaluate(plan, output, receipt, CONTROL, ckpt, stats)
         result = compare(control, candidate, plan['gates'])
         write_json(output / 'comparison.json', dict(
             identity, run_id=plan['run_id'], protocol='m-owodb', task=1, formal=False,
-            author_test_evaluations=0, gpu_uuid=plan['gpu_uuid'], arm_endpoint_round=10,
+            author_test_evaluations=0, gpu_uuid=gpu_uuid, arm_endpoint_round=10,
             control=control, level_alignment=candidate, **result))
         print('G1-6-10r fixed endpoint', result['checks'], result['deltas'], flush=True)
 
