@@ -967,6 +967,11 @@ def main(args, *, bbox_observer=None, bbox_observer_factory=None):
                 off_neighborhood_basis=off_neighborhood_basis,
                 off_projection_coef=args.off_projection_coef,
                 discovery_teacher=discovery_teacher, runtime_profile=runtime_profile)
+        if getattr(args, 'screen_within_class_rank', False) and epoch >= criterion.warmup:
+            for key in ('within_class_unknown_pairs_unscaled', 'within_class_known_pairs_unscaled',
+                        'loss_within_class_rank'):
+                if not train_stats.get(key, 0) > 0:
+                    raise ValueError(f'Inactive within-class ranking after warmup: {key}')
         lr_scheduler.step()
         if report_screen_diagnostics and device.type == 'cuda':
             train_stats['peak_allocated_mib'] = torch.cuda.max_memory_allocated(device) / 2**20

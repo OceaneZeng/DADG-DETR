@@ -165,6 +165,11 @@ def configure_run(args):
                              or getattr(args, 'screen_small_box_quality_rank', False))
     rank_scale = getattr(args, 'screen_rank_feature_grad_scale', 1.)
     detach_rank = getattr(args, 'screen_detach_rank_features', False)
+    if getattr(args, 'screen_within_class_rank', False) and not (
+            getattr(args, 'screen_level_alignment', False) and getattr(args, 'screen_matched_rank', False)
+            and getattr(args, 'screen_detach_matched_objectness', False) and args.owod_screening
+            and args.owod_stage == 0 and args.owod_phase == 'increment' and not args.screen_author_eval):
+        raise ValueError('Within-class ranking requires the matched Task 1 level-alignment screen')
     if (getattr(args, 'screen_level_alignment', False)
             and not getattr(args, 'screen_isolate_proposal_balance', False)):
         raise ValueError('Cross-level quality alignment requires the isolated proposal screening recipe')
@@ -637,6 +642,7 @@ def validate_checkpoint(args, checkpoint, resume=False):
                                ('screen_proposal_size_weights', None),
                                ('screen_isolate_proposal_balance', False),
                                ('screen_level_alignment', False),
+                               ('screen_within_class_rank', False),
                                ('screen_rank_feature_grad_scale', 1.),
                                ('screen_detach_rank_features', False)):
             if field == 'discovery_known_rank_coef' and (from_masked_finetune_parent or (

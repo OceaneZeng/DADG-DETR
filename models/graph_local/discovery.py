@@ -57,6 +57,30 @@ def pseudo_unknown_rank_loss(outputs, known_ids, pseudo, confidence, *, matched_
     return losses
 
 
+def within_class_rank_loss(outputs, known_ids, labels, pseudo, confidence, background):
+    """Rank positives against same-label rivals within each training image."""
+    obj = F.logsigmoid(outputs['pred_objectness'].float())
+    known = F.logsigmoid(outputs['pred_logits'][..., known_ids].float())
+    novelty = F.logsigmoid(outputs['pred_novelty'].float())
+    # A matched foreground query can be the negative for another class.
+    # Suppress that label without suppressing the object's existence.
+    scores = torch.cat((known, novelty[..., None]), dim=-1)
+    negatives = scores + obj.detach()[..., None]
+    positives = torch.cat((known + obj.detach()[..., None], (novelty + obj)[..., None]), dim=-1)
+    matched = labels >= 0
+    true_class = labels[..., None] == labels.new_tensor(known_ids)
+    positive = torch.cat((true_class, pseudo[..., None]), dim=-1)
+    eligible = (matched | background) & ~pseudo
+    rivals = eligible[..., None] & ~positive
+    best = negatives.masked_fill(~rivals, -torch.inf).amax(dim=1, keepdim=True)
+    supported = positive & rivals.any(dim=1, keepdim=True)
+    weights = torch.where(pseudo, confidence.detach().float(), 1.)[..., None] * supported
+    loss = (F.softplus(best - positives) * weights).sum() / weights.sum().clamp_min(1.)
+    return dict(loss_within_class_rank=loss,
+                within_class_known_pairs=supported[..., :-1].sum().float(),
+                within_class_unknown_pairs=(weights[..., -1] > 0).sum().float())
+
+
 def known_unknown_log_ratio(logits, novelty, labels, known_ids, scoring='hierarchical'):
     """log(S_unknown / S_true_known) on released, matched GT slots.
 
@@ -394,6 +418,9 @@ class DiscoveryCriterion(nn.Module):
         self.level_alignment = getattr(args, 'screen_level_alignment', False)
         self.unknown_rank = getattr(args, 'screen_unknown_rank', False)
         self.matched_rank = getattr(args, 'screen_matched_rank', False)
+        self.within_class_rank = getattr(args, 'screen_within_class_rank', False)
+        if self.within_class_rank:
+            self.weight_dict['loss_within_class_rank'] = UNKNOWN_RANK_WEIGHT
         self.detach_matched_objectness = getattr(args, 'screen_detach_matched_objectness', False)
         if self.matched_rank:
             self.weight_dict['loss_matched_rank'] = UNKNOWN_RANK_WEIGHT
@@ -575,6 +602,12 @@ class DiscoveryCriterion(nn.Module):
             losses.update(pseudo_unknown_rank_loss(
                 outputs, self.known_ids, pseudo, confidence, matched_labels=labels,
                 detach_matched_objectness=self.detach_matched_objectness))
+            if self.within_class_rank:
+                # Without the EMA view the warmup miner has no pseudo targets
+                # and its single-view background is not a verified negative.
+                trusted = background & ~foreground if teacher is not None else torch.zeros_like(background)
+                losses.update(within_class_rank_loss(
+                    outputs, self.known_ids, labels, pseudo, confidence, trusted))
         if self.duplicate_rank_coef:
             rank_loss = outputs['pred_novelty'].new_zeros(())
             count = rank_loss
