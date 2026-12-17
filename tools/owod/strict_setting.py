@@ -168,7 +168,7 @@ def configure_run(args):
     if getattr(args, 'screen_shortlist_localization', False) and not (
             getattr(args, 'screen_level_alignment', False) and not getattr(args, 'screen_within_class_rank', False)
             and args.owod_screening and args.owod_stage == 0 and args.owod_phase == 'increment'
-            and args.owod_protocol == 'm-owodb' and not args.screen_author_eval):
+            and getattr(args, 'screen_coverage_rank', False) and not args.screen_author_eval):
         raise ValueError('Shortlist localization requires the original M Task 1 level-alignment screen')
     if getattr(args, 'screen_within_class_rank', False) and not (
             getattr(args, 'screen_level_alignment', False) and getattr(args, 'screen_matched_rank', False)
