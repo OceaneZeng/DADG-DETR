@@ -119,10 +119,20 @@ also requires `--panel-parent CHECKPOINT` for the pinned G1-6-11 epoch 10 model.
 This starts with calibration of stage 0 and trains six phases totaling 39
 epochs. The archived Task 1 measurements are reused. S discovery and both
 controls start independently at Task 1 from DINO and train 49 epochs each.
-If only one card is idle, `--prepare-panel-gnn` completes only the single-device
-stage 0 calibration. After two cards pass admission, replace that flag with
-`--resume`. The calibration receipt binds the checkpoint, seal, filtered
-annotations, GNN and entire plan before training can skip calibration.
+For panel training choose `--nproc-per-node 1 --batch-size 2` or
+`--nproc-per-node 2 --batch-size 1`. Keep the layout fixed from the first
+training step through the final endpoint. A single rank drops an unmatched
+last image in an odd-length training set. DDP uses a padded sampler and
+distributed gradient reduction, so the optimization trajectories can differ.
+
+`--prepare-panel-gnn` runs only the single-device M stage 0 calibration.
+For unchanged settings replace this flag with `--resume` to start training.
+To use a completed calibration from a two-rank plan before any training,
+replace the flag with `--prepared-panel-plan-sha256 SHA256` and select
+the single-rank layout. Use the SHA-256 of the original `benchmark_plan.json`.
+The runner verifies that plan, parent, seal, filtered annotations, GNN and
+receipt, preserves the original plan, and writes `benchmark_plan_1x2.json`.
+Subsequent restarts use the same arguments plus `--resume`.
 Use `--dry-run` to inspect the planned commands before any GPU launch.
 Known AP50 and proxy recall use separate image sets. Interpret WI using the
 recorded prefix and achieved recall. Task 4 has no unknown evaluation.

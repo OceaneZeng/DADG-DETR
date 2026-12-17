@@ -9,6 +9,7 @@ from unittest.mock import patch
 
 from tools.owod import training_panels as panels
 from tools.owod.protocol import file_sha256
+from tools.owod.strict_setting import valid_10plus3_layout
 
 
 def digest(name):
@@ -22,6 +23,35 @@ def payload(names):
 
 
 class IsolationTests(unittest.TestCase):
+    def test_panel_single_gpu_keeps_effective_batch_two(self):
+        self.assertTrue(valid_10plus3_layout(True, 1, 2))
+        self.assertTrue(valid_10plus3_layout(True, 2, 1))
+        self.assertFalse(valid_10plus3_layout(True, 1, 1))
+        self.assertFalse(valid_10plus3_layout(False, 1, 2))
+
+    def test_prepared_gnn_keeps_original_plan_and_is_pretraining_only(self):
+        with tempfile.TemporaryDirectory() as td:
+            path = Path(td) / 'benchmark_plan.json'
+            gnn = path.parent / 'gnn' / 'stage_0'
+            first = dict(kind='calibration', stage=0, output_dir=str(gnn))
+            original = dict(protocol='m-owodb', panel_parent_sha256=panels.PARENT, panel_sha256=digest('seal'),
+                            runs=[first, dict(epochs=10)])
+            key = panels.write_once(path, original)
+            args = SimpleNamespace(prepared_panel_plan_sha256=key, training_panels=['seal', digest('seal')])
+            single = dict(prepared_panel_plan_sha256=key, runs=[first])
+            receipt = dict(plan_sha256=key, gnn_sha256=digest('gnn'))
+            panels.write_once(gnn / 'panel_calibration.json', receipt)
+            with patch.object(panels, 'calibration_record', return_value=receipt) as checked:
+                panels.verify_prepared_calibration(path, original, single, args)
+                checked.assert_called_once_with(first, path, args)
+                self.assertEqual(key, file_sha256(path))
+                checked.return_value = dict(receipt, gnn_sha256=digest('changed'))
+                with self.assertRaisesRegex(ValueError, 'GNN changed'):
+                    panels.verify_prepared_calibration(path, original, single, args)
+                (path.parent / 'stage_1').mkdir()
+                with self.assertRaisesRegex(ValueError, 'training has started'):
+                    panels.verify_prepared_calibration(path, original, single, args)
+
     def test_cross_protocol_transitive_aliases(self):
         groups = panels.identity_groups({'m': {'abc': digest('one'), 'xyz': digest('one')},
                                          's': {'abc': digest('two'), 'dup': digest('two')}})

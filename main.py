@@ -35,7 +35,7 @@ from util.experiment_log import (archive_log_file, experiment_log_path,
                                  prepare_log_file, start_file_logging,
                                  stop_file_logging)
 from models.owod_detector import detector_profile_dict
-from tools.owod.strict_setting import configure_run, validate_checkpoint
+from tools.owod.strict_setting import configure_run, valid_10plus3_layout, validate_checkpoint
 
 
 def load_local_checkpoint(path):
@@ -392,8 +392,10 @@ def main(args, *, bbox_observer=None, bbox_observer_factory=None):
     if args.paper_baseline == 'cat' and not Path(args.cat_proposals).is_file():
         raise ValueError('CAT requires an existing --cat-proposals file')
     utils.init_distributed_mode(args)
-    if getattr(args, 'full_10plus3', False) and utils.get_world_size() != 2:
-        raise ValueError('The full 10+3 plan uses two ranks of batch one')
+    if getattr(args, 'full_10plus3', False):
+        args.world_size = utils.get_world_size()
+        if not valid_10plus3_layout(getattr(args, 'training_panels', None), args.world_size, args.batch_size):
+            raise ValueError('Unexpected world size or batch size for the 10+3 plan')
     args.training_runtime = {
         'version': 3, 'worker_start_method': 'spawn' if args.num_workers > 0 else 'none',
         'persistent_workers': False, 'checkpoint_save': 'atomic-replace',

@@ -12,6 +12,11 @@ G1_5_FINETUNE_LR = (1.5e-5, 5e-7)
 FULL_INCREMENT_EPOCHS = 10
 
 
+def valid_10plus3_layout(panels, world_size, batch_size):
+    """The training-source comparison also permits one GPU with a full batch of two."""
+    return (world_size, batch_size) == (2, 1) or (bool(panels) and (world_size, batch_size) == (1, 2))
+
+
 def proposal_size_balance(fit, active_classes):
     """G1-6-11 weights from ordinary released boxes before augmentation."""
     dims = {im['id']: (im['width'], im['height']) for im in fit['images']}
@@ -252,7 +257,8 @@ def configure_run(args):
         if (args.g1_5 or not args.owod_manifest or args.owod_stage not in range(4)
                 or args.owod_recipe != 'ow-detr-paper' or not args.backbone_weights
                 or args.owod_screening or getattr(args, 'owod_fit_diagnostic', None) or args.skip_eval
-                or args.seed != 42 or args.batch_size != 1 or args.sgd or args.pause_after_epochs
+                or args.seed != 42 or args.batch_size not in ((1, 2) if panels else (1,))
+                or args.sgd or args.pause_after_epochs
                 or (args.epochs, args.lr_drop, args.eval_interval) != (epochs, epochs, epochs)
                 or (args.lr, args.lr_backbone) != rates or args.num_queries != 100
                 or args.paper_baseline or args.with_tree or args.discovery_warmup != 1
@@ -681,7 +687,9 @@ def validate_checkpoint(args, checkpoint, resume=False):
         raise ValueError('The 10+3 chain requires its own full-data checkpoints')
     if short and not archived_parent:
         expected_epochs = G1_5_FINETUNE_EPOCHS if saved.owod_phase == 'finetune' else FULL_INCREMENT_EPOCHS
-        if saved.epochs != expected_epochs or saved.seed != args.seed or saved.world_size != 2 or saved.batch_size != 1:
+        if (saved.epochs != expected_epochs or saved.seed != args.seed
+                or not valid_10plus3_layout(panels, saved.world_size, saved.batch_size)
+                or (saved.world_size, saved.batch_size) != (args.world_size, args.batch_size)):
             raise ValueError('Changed 10+3 checkpoint budget')
         if resume and saved.full_task1_balance != args.full_task1_balance:
             raise ValueError('Changed full-data proposal weights on resume')

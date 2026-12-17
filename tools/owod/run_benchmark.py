@@ -18,7 +18,7 @@ if str(ROOT) not in sys.path:
 from tools.owod.protocol import file_sha256, read_json, resolve_image_root, stage_files
 from tools.owod.screening_data import write_json
 from tools.owod.strict_setting import (FULL_INCREMENT_EPOCHS, G1_5_FINETUNE_EPOCHS, G1_5_FINETUNE_LR,
-                                       G1_5_INCREMENT_EPOCHS, G1_5_INCREMENT_LR)
+                                       G1_5_INCREMENT_EPOCHS, G1_5_INCREMENT_LR, valid_10plus3_layout)
 
 
 G1_5_MILESTONES = {
@@ -91,11 +91,13 @@ def build_plan(args):
     method = getattr(args, 'method', 'control')
     short = getattr(args, 'full_10plus3', False)
     formal_candidate = getattr(args, 'g1_5', False) or (short and method == 'discovery')
+    layout_ok = (not (short or formal_candidate)
+                 or valid_10plus3_layout(panels, args.nproc_per_node, args.batch_size))
     if short and (getattr(args, 'g1_5', False) or method not in ('control', 'discovery')
                   or args.recipe != 'ow-detr-paper' or args.finetune_epochs is not None
-                  or task1_only or screening or args.seed != 42 or args.nproc_per_node != 2
-                  or args.batch_size != 1 or getattr(args, 'control_lr_scale', 1.) != 1.):
-        raise ValueError('Full 10+3 requires a fresh four-task discovery or control plan with two ranks of batch 1')
+                  or task1_only or screening or args.seed != 42 or not layout_ok
+                  or getattr(args, 'control_lr_scale', 1.) != 1.):
+        raise ValueError('10+3 requires the registered four-task discovery or control budget and GPU layout')
     protected_refill = getattr(args, 'task2_protected_refill', False)
     refill_same_class_overlap = getattr(args, 'task2_refill_same_class_overlap', False)
     if refill_same_class_overlap and not protected_refill:
@@ -147,8 +149,8 @@ def build_plan(args):
                 or discovery_lr_scale != 1. or known_rank_coef or background_negative or ramp_epochs
                 or feature_grad_scale != 1. or objectness_loss != 'balanced-bce' or pseudo_normalization != 'weight-sum'
                 or getattr(args, 'graph_localization', 'frozen') != 'frozen' or risk_mode != 'learned'
-                or args.seed != 42 or args.nproc_per_node != 2 or args.batch_size != 1):
-            raise ValueError('G1-5 requires the complete matched focal discovery chain, seed 42 and two ranks of batch 1')
+                or args.seed != 42 or not layout_ok):
+            raise ValueError('Expected the complete matched focal discovery chain, seed 42 and registered GPU layout')
     if formal_candidate or short:
         epochs = FULL_INCREMENT_EPOCHS if short else G1_5_INCREMENT_EPOCHS
         ft_epochs = G1_5_FINETUNE_EPOCHS
@@ -374,6 +376,12 @@ def build_plan(args):
                                           known_images=1655, known_ap50=0.656207946606567,
                                           u_recall=936/2622, reference128_u_recall=103/329,
                                           training='1x2 parent to 2x1 DDP. Sampling and reduction differ.')
+        if args.nproc_per_node == 1:
+            result['panel_layout'] = dict(world_size=1, batch_per_gpu=2, drop_last=True)
+            if archived:
+                result['task1_reused']['training'] = '1x2 parent to 1x2 training. New optimizer each phase.'
+        if getattr(args, 'prepared_panel_plan_sha256', None):
+            result['prepared_panel_plan_sha256'] = args.prepared_panel_plan_sha256
     return result
 
 
@@ -433,7 +441,9 @@ def get_args_parser():
     parser.add_argument('--training-panels', nargs=2, metavar=('SEAL', 'SHA256'))
     parser.add_argument('--panel-parent', help='Verified archived M discovery Task 1 checkpoint')
     parser.add_argument('--prepare-panel-gnn', action='store_true',
-                        help='Stop after single-device M panel calibration. Resume the same plan for two-rank training.')
+                        help='Stop after single-device M panel calibration. Resume the same plan for training.')
+    parser.add_argument('--prepared-panel-plan-sha256',
+                        help='Use an already verified M stage 0 calibration before starting single-GPU training')
     parser.add_argument('--task1-only', action='store_true',
                         help='Train only full-data Task 1 and stop before any increment/calibration')
     parser.add_argument('--pause-after-epochs', type=int, default=0,
@@ -500,6 +510,10 @@ def main(argv=None):
     args = parser.parse_args(argv)
     if args.prepare_panel_gnn and not (args.training_panels and args.panel_parent):
         raise ValueError('Separate calibration is restricted to the archived M panel parent')
+    if args.prepared_panel_plan_sha256 and not (
+            args.training_panels and args.panel_parent and not args.prepare_panel_gnn
+            and (args.nproc_per_node, args.batch_size) == (1, 2)):
+        raise ValueError('A prepared two-rank plan can only supply M stage 0 to a fresh 1x2 panel chain')
     if args.nproc_per_node < 1 or args.batch_size < 1 or (args.finetune_epochs is not None and args.finetune_epochs < 1):
         raise ValueError('Process count, batch size and finetuning epochs must be positive')
     if args.profile_runtime_steps < 0 or args.profile_runtime_warmup < 0:
@@ -516,6 +530,18 @@ def main(argv=None):
     if args.backbone_weights:
         args.backbone_weights = args.backbone_weights.resolve()
     plan = build_plan(args)
+    root = args.output_dir / plan['protocol'] / f'seed_{args.seed}'
+    plan_path = root / 'benchmark_plan.json'
+    if args.prepared_panel_plan_sha256:
+        from tools.owod.training_panels import verify_prepared_calibration
+        prior = argparse.Namespace(**vars(args))
+        prior.nproc_per_node, prior.batch_size = 2, 1
+        prior.prepared_panel_plan_sha256 = None
+        prior.dry_run = True
+        verify_prepared_calibration(plan_path, build_plan(prior), plan, args)
+        plan_path = root / 'benchmark_plan_1x2.json'
+    elif args.training_panels and (root / 'benchmark_plan_1x2.json').exists():
+        raise ValueError('The calibrated chain is already bound to its single-GPU training plan')
     if args.dry_run:
         for run in plan['runs']:
             command = list(run['command'])
@@ -526,15 +552,14 @@ def main(argv=None):
                             '--profile-runtime-warmup', str(args.profile_runtime_warmup)]
             print(shlex.join(command))
         return 0
-    root = args.output_dir / plan['protocol'] / f'seed_{args.seed}'
-    plan_path = root / 'benchmark_plan.json'
     if plan_path.is_file():
         if not args.resume or read_json(plan_path) != plan:
             raise ValueError('Output already has a plan; resume only with unchanged input and settings')
-    elif root.exists() and any(root.iterdir()):
+    elif not args.prepared_panel_plan_sha256 and root.exists() and any(root.iterdir()):
         raise ValueError('Use a clean output directory')
     root.mkdir(parents=True, exist_ok=True)
-    plan_path.write_text(json.dumps(plan, indent=2) + '\n', encoding='utf-8')
+    if not plan_path.exists():
+        plan_path.write_text(json.dumps(plan, indent=2) + '\n', encoding='utf-8')
     env = os.environ.copy()
     env['PYTHONPATH'] = str(ROOT / 'models/ops') + os.pathsep + str(ROOT) + os.pathsep + env.get('PYTHONPATH', '')
     if args.gpus:
@@ -543,6 +568,9 @@ def main(argv=None):
     for run in plan['runs']:
         directory = Path(run['output_dir'])
         if run.get('kind') == 'calibration':
+            if args.prepared_panel_plan_sha256 and run['stage'] == 0:
+                print(f'Verified prepared panel calibration: {directory}', flush=True)
+                continue
             receipt = directory / 'panel_calibration.json'
             if args.training_panels and args.resume and receipt.is_file():
                 from tools.owod.training_panels import calibration_record

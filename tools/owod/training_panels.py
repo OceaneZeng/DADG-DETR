@@ -322,6 +322,24 @@ def calibration_record(run, plan_path, args):
                 completion_sha256=file_sha256(directory / 'calibration_complete.json'))
 
 
+def verify_prepared_calibration(path, expected, single, args):
+    """Bind a completed, pre-training M calibration to its original two-rank plan."""
+    original = read_json(verified(path, args.prepared_panel_plan_sha256))
+    first = single['runs'][0]
+    if (original != expected or original['runs'][0] != first
+            or first.get('kind') != 'calibration' or first['stage'] != 0
+            or original['protocol'] != 'm-owodb' or original['panel_parent_sha256'] != PARENT
+            or original['panel_sha256'] != args.training_panels[1]
+            or single['prepared_panel_plan_sha256'] != args.prepared_panel_plan_sha256):
+        raise ValueError('Prepared M calibration has a different source or schedule')
+    if not (path.parent / 'benchmark_plan_1x2.json').exists():
+        if any(p.name not in ('gnn', path.name) for p in path.parent.iterdir()):
+            raise ValueError('Cannot change the GPU layout after training has started')
+    receipt = read_json(Path(first['output_dir']) / 'panel_calibration.json')
+    if receipt != calibration_record(first, path, args):
+        raise ValueError('Prepared calibration receipt or GNN changed')
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     for flag in ('data', 'inventory', 'known-root', 'proxy-root', 'output'):
