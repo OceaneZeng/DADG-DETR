@@ -171,6 +171,9 @@ def screening_files(manifest_path, spec_path, stage):
 
 
 def experiment_files(args, stage):
+    if getattr(args, 'training_panels', None):
+        from tools.owod.training_panels import panel_files
+        return panel_files(Path(args.owod_manifest), args.training_panels, stage)
     fit = getattr(args, 'owod_fit_diagnostic', None)
     if fit and stage == 1:
         manifest, official = stage_files(Path(args.owod_manifest), stage)

@@ -199,8 +199,15 @@ def run(args: argparse.Namespace) -> int:
     probe_sources = class_ids[:args.source_limit] if args.source_limit else class_ids
     if len(probe_sources) < 2:
         raise ValueError("Calibration requires at least two source classes")
-    checked_manifest, files = stage_files(
-        args.manifest, args.stage, allow_unverified=args.allow_unverified_protocol)
+    panels = getattr(args, 'training_panels', None)
+    if panels:
+        from tools.owod.training_panels import panel_files, verify_parent
+        if args.owod_screening or args.allow_unverified_protocol:
+            raise ValueError('Unexpected calibration data override')
+        checked_manifest, files = panel_files(args.manifest, panels, args.stage)
+    else:
+        checked_manifest, files = stage_files(
+            args.manifest, args.stage, allow_unverified=args.allow_unverified_protocol)
     if getattr(args, 'owod_screening', ''):
         from tools.owod.screening_data import screening_files
         checked_manifest, files = screening_files(args.manifest, Path(args.owod_screening), args.stage)
@@ -210,7 +217,13 @@ def run(args: argparse.Namespace) -> int:
     checkpoint_payload = load_local_checkpoint(args.checkpoint)
     checkpoint_args = checkpoint_payload.get('args')
     screen_hash = file_sha256(Path(args.owod_screening)) if getattr(args, 'owod_screening', '') else None
-    if getattr(checkpoint_args, 'owod_screening_sha256', None) != screen_hash:
+    if panels:
+        screen_hash = panels[1]
+    parent = panels and checked_manifest['protocol'] == 'm-owodb' and args.stage == 0
+    if parent:
+        verify_parent(args.checkpoint, checkpoint_payload)
+    elif (getattr(checkpoint_args, 'training_panels', None) != panels
+          or getattr(checkpoint_args, 'owod_screening_sha256', None) != screen_hash):
         raise ValueError('Calibration cannot mix screening and full-data checkpoints')
     expected_phase = 'increment' if args.stage == 0 else 'finetune'
     if (checkpoint_args is None
@@ -252,7 +265,7 @@ def run(args: argparse.Namespace) -> int:
     dataset = build_calibration_dataset(resolve_image_root(args.manifest, checked_manifest), annotation,
                                         lightweight=args.lightweight)
     model, criterion = load_detector(args, args.checkpoint, device)
-    if getattr(checkpoint_args, 'full_task1_balance', None) is not None:
+    if parent or getattr(checkpoint_args, 'full_task1_balance', None) is not None:
         # Calibration has class-filtered probes, never Task 1 training metadata.
         criterion.eval()
     criterion.active_class_ids = class_ids

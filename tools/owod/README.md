@@ -95,6 +95,38 @@ Set `GPU_UUID` to the verified idle RTX 3090 UUID before launch. For the `0.0`
 arm, use `rank-0` in the run name and launcher argument. The result is written
 to `comparison.json` in the corresponding run directory.
 
+### Four-task training-source panels
+
+The panel experiments use `formal=false`, `paper_comparable=false` and
+`author_test_evaluations=0`. Never use their weights to initialize an author
+benchmark. The original manifests, author memory lists and archived parent
+remain read-only. Use `python -m tools.owod.training_panels --help` to inspect
+the sealing arguments. Prepare a SHA-256 map from training images only for
+each protocol, keyed by the released source ID. Use both maps, the pinned
+10r training and known split, and the two original 10v unknown panels to seal
+M and S together. A missing image hash or changed seal is fatal.
+
+At each stage add up to 1,655 held-out images covering current classes and
+carry forward earlier known images. Reserve 1,024 future-only images at each
+of Tasks 1–3. Keep the original M Task 1 panels. New panels exclude all author
+memory images and all images seen by the reused detector. Exclude the global
+union of panel identities and byte aliases from each derived training set,
+including balanced finetuning and GNN calibration. Remove existing conflicts
+without substitutions. Record all removals in the seal.
+
+Pass `--training-panels SEAL_PATH SHA256` with the 10+3 budget below. M discovery
+also requires `--panel-parent CHECKPOINT` for the pinned G1-6-11 epoch 10 model.
+This starts with calibration of stage 0 and trains six phases totaling 39
+epochs. The archived Task 1 measurements are reused. S discovery and both
+controls start independently at Task 1 from DINO and train 49 epochs each.
+If only one card is idle, `--prepare-panel-gnn` completes only the single-device
+stage 0 calibration. After two cards pass admission, replace that flag with
+`--resume`. The calibration receipt binds the checkpoint, seal, filtered
+annotations, GNN and entire plan before training can skip calibration.
+Use `--dry-run` to inspect the planned commands before any GPU launch.
+Known AP50 and proxy recall use separate image sets. Interpret WI using the
+recorded prefix and achieved recall. Task 4 has no unknown evaluation.
+
 ### Full-data G1-6-11 and matching control
 
 Use `run_benchmark.py --full-10plus3` with the author manifest, DINO R50,

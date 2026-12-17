@@ -128,6 +128,8 @@ def get_args_parser():
                         help='Update only the quality head from the auxiliary small-box ranking loss')
     parser.add_argument('--screen-rank-feature-grad-scale', type=float, default=1.,
                         help='Scale the auxiliary small-box ranking gradient into Task 1 encoder features')
+    parser.add_argument('--training-panels', nargs=2, metavar=('SEAL', 'SHA256'),
+                        help='Pinned training-only 10+3 panels, never author evaluation')
     parser.add_argument('--owod-screening', default='',
                         help='Verified training-only diagnostic selection; not an official benchmark run')
     parser.add_argument('--owod-fit-diagnostic', nargs=2, metavar=('PLAN', 'SHA256'),

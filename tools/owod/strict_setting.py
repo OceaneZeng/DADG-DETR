@@ -133,6 +133,10 @@ def fit_masked_finetune_source(args, plan):
 
 
 def configure_run(args):
+    panels = getattr(args, 'training_panels', None)
+    if panels and (not args.full_10plus3 or args.owod_screening or args.screen_author_eval
+                   or args.g1_5 or getattr(args, 'owod_fit_diagnostic', None)):
+        raise ValueError('Training-source panels require a dedicated 10+3 plan')
     if getattr(args, 'task2_refill_same_class_overlap', False) and not getattr(args, 'task2_protected_refill', False):
         raise ValueError('Same-class overlap requires Task 2 protected refill')
     if getattr(args, 'task2_protected_refill', False) and not (
@@ -361,7 +365,16 @@ def configure_run(args):
         return
     if not args.owod_manifest or args.owod_stage is None:
         raise ValueError('OWOD experiments require an author-release manifest and stage')
-    manifest, files = stage_files(Path(args.owod_manifest), args.owod_stage)
+    if panels:
+        from tools.owod.training_panels import DINO, panel_files
+        manifest, files = panel_files(Path(args.owod_manifest), panels, args.owod_stage)
+        if manifest['protocol'] == 'm-owodb' and args.owod_discovery and args.owod_stage == 0:
+            raise ValueError('M discovery must reuse the archived Task 1 checkpoint')
+        args.owod_screening_sha256 = panels[1]
+        args.formal = args.paper_comparable = False
+        args.author_test_evaluations = 0
+    else:
+        manifest, files = stage_files(Path(args.owod_manifest), args.owod_stage)
     recipe = getattr(args, 'owod_recipe', None)
     if recipe not in ('ore-paper', 'ow-detr-paper'):
         raise ValueError('OWOD runs must explicitly select --owod-recipe ore-paper or ow-detr-paper')
@@ -371,7 +384,7 @@ def configure_run(args):
     if phase == 'finetune' and args.owod_stage == 0:
         raise ValueError('Task 1 has no incremental balanced-finetuning phase')
     expected_train = files['increment_train' if phase == 'increment' else 'train']
-    for field, expected in [('train_ann', expected_train), ('val_ann', files['full_val'])]:
+    for field, expected in [('train_ann', expected_train), ('val_ann', files['known' if panels else 'full_val'])]:
         supplied = getattr(args, field, '')
         if supplied and file_sha256(Path(supplied)) != file_sha256(expected):
             raise ValueError(f'{field} does not match the official {phase} phase; {RETIRED_MESSAGE}')
@@ -401,6 +414,8 @@ def configure_run(args):
         raise ValueError('S-OWODB original OW-DETR setting requires --backbone-weights with DINO ResNet-50 weights')
     args.owod_manifest_sha256 = file_sha256(Path(args.owod_manifest))
     args.backbone_weights_sha256 = file_sha256(Path(args.backbone_weights)) if args.backbone_weights else None
+    if panels and args.backbone_weights_sha256 != DINO:
+        raise ValueError('Panel chains require the pinned DINO R50 backbone')
     args.owod_evaluation = manifest['evaluation']
     args.owod_protocol = manifest['protocol']
     if short:
@@ -410,7 +425,7 @@ def configure_run(args):
         raise ValueError('Coverage ranking is registered for M-OWODB only')
     args.owod_max_detections = 50 if (manifest['protocol'] == 's-owodb'
                                    or getattr(args, 'owod_recipe', None) == 'ow-detr-paper') else 100
-    args.paper_comparable_protocol = True
+    args.paper_comparable_protocol = not panels
     fit = getattr(args, 'owod_fit_diagnostic', None)
     if fit:
         screened_fit = bool(args.owod_screening)
@@ -560,6 +575,14 @@ def validate_checkpoint(args, checkpoint, resume=False):
     if not getattr(args, 'owod_manifest', ''):
         return
     saved = checkpoint.get('args')
+    panels = getattr(args, 'training_panels', None)
+    archived_parent = bool(panels and not resume and args.owod_discovery and args.owod_protocol == 'm-owodb'
+                           and args.owod_stage == 1 and args.owod_phase == 'increment')
+    if archived_parent:
+        from tools.owod.training_panels import verify_parent
+        verify_parent(args.pretrained, checkpoint)
+    elif getattr(saved, 'training_panels', None) != panels:
+        raise ValueError('Cannot change the sealed panel plan within the chain')
     fit = getattr(args, 'owod_fit_diagnostic_sha256', None)
     saved_fit = getattr(saved, 'owod_fit_diagnostic_sha256', None)
     from_registered_parent = (fit and not saved_fit and not resume and args.owod_stage == 1
@@ -647,16 +670,16 @@ def validate_checkpoint(args, checkpoint, resume=False):
     elif (not args.pretrained or file_sha256(Path(args.pretrained)) != args.screen_branch_checkpoint_sha256
           or getattr(saved, 'seed', None) != args.seed):
         raise ValueError('Shared Task 1 checkpoint or seed mismatch')
-    if getattr(saved, 'owod_screening_sha256', None) != getattr(args, 'owod_screening_sha256', None):
+    if not archived_parent and getattr(saved, 'owod_screening_sha256', None) != getattr(args, 'owod_screening_sha256', None):
         raise ValueError('Cannot mix screening and full benchmark checkpoints or different screening data')
     if (saved is None or getattr(saved, 'owod_manifest_sha256', None) != args.owod_manifest_sha256):
         raise ValueError('Checkpoint belongs to an old/custom/different benchmark manifest')
     if getattr(saved, 'owod_recipe', None) != args.owod_recipe:
         raise ValueError('Training recipe changed within the checkpoint chain')
     short = getattr(args, 'full_10plus3', False)
-    if short != getattr(saved, 'full_10plus3', False):
+    if not archived_parent and short != getattr(saved, 'full_10plus3', False):
         raise ValueError('The 10+3 chain requires its own full-data checkpoints')
-    if short:
+    if short and not archived_parent:
         expected_epochs = G1_5_FINETUNE_EPOCHS if saved.owod_phase == 'finetune' else FULL_INCREMENT_EPOCHS
         if saved.epochs != expected_epochs or saved.seed != args.seed or saved.world_size != 2 or saved.batch_size != 1:
             raise ValueError('Changed 10+3 checkpoint budget')
@@ -697,6 +720,14 @@ def validate_checkpoint(args, checkpoint, resume=False):
                                ('screen_shortlist_localization', False),
                                ('screen_rank_feature_grad_scale', 1.),
                                ('screen_detach_rank_features', False)):
+            if archived_parent and field in (
+                    'screen_coverage_rank', 'screen_unknown_rank', 'screen_matched_rank',
+                    'screen_detach_matched_objectness', 'screen_proposal_size_weights',
+                    'screen_isolate_proposal_balance', 'screen_level_alignment',
+                    'screen_within_class_rank', 'screen_detach_rank_features'):
+                if getattr(args, field, default) != default:
+                    raise ValueError('G1-6-11 ranking auxiliaries must end at Task 1')
+                continue
             if field == 'discovery_known_rank_coef' and (from_masked_finetune_parent or (
                     masked_phase_transition and getattr(args, 'owod_fit_screened_parent', False)
                     and getattr(args, 'owod_fit_masked_finetune_protections', ()) == ['current_distill'])):
@@ -735,7 +766,11 @@ def validate_checkpoint(args, checkpoint, resume=False):
         specs = getattr(saved, 'graph_adapter_specs', [])
         if len(specs) != saved.owod_stage:
             raise ValueError('Graph checkpoint has an incomplete persistent adapter bank')
-        manifest, _ = stage_files(Path(args.owod_manifest), saved.owod_stage)
+        if panels:
+            from tools.owod.training_panels import source_manifest
+            manifest = source_manifest(Path(args.owod_manifest))
+        else:
+            manifest, _ = stage_files(Path(args.owod_manifest), saved.owod_stage)
         for index, spec in enumerate(specs, start=1):
             record = manifest['stages'][index]
             old = set(record['active_classes']) - set(record['classes'])

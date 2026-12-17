@@ -34,7 +34,23 @@ G1_5_MILESTONES = {
 
 
 def build_plan(args):
-    manifest, _ = stage_files(args.manifest, 0)
+    panels = getattr(args, 'training_panels', None)
+    archived = getattr(args, 'panel_parent', None)
+    if panels:
+        from tools.owod.training_panels import DINO, PARENT, SCOPE, panel_files, verified
+        if not getattr(args, 'full_10plus3', False) or args.owod_screening or args.g1_5:
+            raise ValueError('Training-source panels require the separate 10+3 schedule')
+        manifest, _ = panel_files(args.manifest, panels, 0)
+        reuse = manifest['protocol'] == 'm-owodb' and args.method == 'discovery'
+        if bool(archived) != reuse:
+            raise ValueError('Only M discovery must start from the archived G1-6-11 endpoint')
+        if reuse and not args.dry_run:
+            verified(archived, PARENT)
+        verified(args.backbone_weights, DINO)
+    else:
+        if archived:
+            raise ValueError('A diagnostic parent is restricted to the training-panel chain')
+        manifest, _ = stage_files(args.manifest, 0)
     screening = getattr(args, 'owod_screening', None)
     shared = getattr(args, 'screen_shared_task1', None)
     shared_gnn = getattr(args, 'screen_shared_gnn', None)
@@ -166,8 +182,10 @@ def build_plan(args):
         from tools.owod.shared_task1 import validate_inputs
         shared_identity = validate_inputs(args.manifest, screening, shared, shared_gnn,
                                           args.backbone_weights, args.seed)
-    runs, previous = [], shared
-    for stage in (range(1) if task1_only else range(1, 2) if shared else range(2 if screening else 4)):
+    runs, previous = [], archived or shared
+    stages = (range(1, 4) if archived else range(1) if task1_only else
+              range(1, 2) if shared else range(2 if screening else 4))
+    for stage in stages:
         gnn_checkpoint = None
         if shared:
             gnn_checkpoint = shared_gnn
@@ -184,8 +202,16 @@ def build_plan(args):
                              '--probe-rank', str(args.graph_adapter_rank)]})
             if screening:
                 runs[-1]['command'] += ['--owod-screening', str(screening)]
-        _, files = stage_files(args.manifest, stage)
-        for key in ('increment_train', 'train', 'full_val'):
+            if panels:
+                runs[-1]['command'] += ['--training-panels', *panels]
+        if panels:
+            _, files = panel_files(args.manifest, panels, stage)
+        else:
+            _, files = stage_files(args.manifest, stage)
+        for key in (files if panels else ('increment_train', 'train', 'full_val')):
+            if panels and args.dry_run:
+                # The local planning checkout uses the verified server image inventory.
+                continue
             payload = read_json(files[key])
             missing = [image['file_name'] for image in payload['images']
                        if not (image_root / image['file_name']).is_file()]
@@ -256,6 +282,8 @@ def build_plan(args):
                     command += ['--old-class-distillation', '--distill-old-class-ids', *map(str, teacher_classes)]
             if short:
                 command += ['--full-10plus3']
+                if panels:
+                    command += ['--training-panels', *panels]
             elif formal_candidate:
                 command += ['--g1-5']
             if formal_candidate:
@@ -337,6 +365,15 @@ def build_plan(args):
                                 world_size=args.nproc_per_node, batch_per_gpu=args.batch_size,
                                 effective_batch_size=args.nproc_per_node * args.batch_size,
                                 milestone_floors=list(G1_5_MILESTONES[manifest['protocol']])))
+    if panels:
+        result.update(**SCOPE, recipe_source='Training-source panels, 10+3, no author evaluation',
+                      panel_sha256=panels[1], panel_parent_sha256=PARENT if archived else None,
+                      epochs_to_train=sum(r.get('epochs', 0) for r in runs))
+        if archived:
+            result['task1_reused'] = dict(checkpoint=str(archived), epoch=10, steps=74480,
+                                          known_images=1655, known_ap50=0.656207946606567,
+                                          u_recall=936/2622, reference128_u_recall=103/329,
+                                          training='1x2 parent to 2x1 DDP. Sampling and reduction differ.')
     return result
 
 
@@ -393,6 +430,10 @@ def record_full_endpoint(root, run, protocol):
 def get_args_parser():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('--manifest', required=True, type=Path)
+    parser.add_argument('--training-panels', nargs=2, metavar=('SEAL', 'SHA256'))
+    parser.add_argument('--panel-parent', help='Verified archived M discovery Task 1 checkpoint')
+    parser.add_argument('--prepare-panel-gnn', action='store_true',
+                        help='Stop after single-device M panel calibration. Resume the same plan for two-rank training.')
     parser.add_argument('--task1-only', action='store_true',
                         help='Train only full-data Task 1 and stop before any increment/calibration')
     parser.add_argument('--pause-after-epochs', type=int, default=0,
@@ -457,11 +498,15 @@ def get_args_parser():
 def main(argv=None):
     parser = get_args_parser()
     args = parser.parse_args(argv)
+    if args.prepare_panel_gnn and not (args.training_panels and args.panel_parent):
+        raise ValueError('Separate calibration is restricted to the archived M panel parent')
     if args.nproc_per_node < 1 or args.batch_size < 1 or (args.finetune_epochs is not None and args.finetune_epochs < 1):
         raise ValueError('Process count, batch size and finetuning epochs must be positive')
     if args.profile_runtime_steps < 0 or args.profile_runtime_warmup < 0:
         raise ValueError('Runtime profile steps and warmup must be nonnegative')
     args.manifest = args.manifest.resolve()
+    if args.training_panels:
+        args.training_panels[0] = str(Path(args.training_panels[0]).resolve())
     if args.owod_screening:
         args.owod_screening = args.owod_screening.resolve()
     for field in ('screen_shared_task1', 'screen_shared_gnn'):
@@ -498,11 +543,23 @@ def main(argv=None):
     for run in plan['runs']:
         directory = Path(run['output_dir'])
         if run.get('kind') == 'calibration':
-            # Content-addressed calibration caches are verified by its runner.
-            # Re-run on resume so changed/partial artifacts cannot be trusted.
+            receipt = directory / 'panel_calibration.json'
+            if args.training_panels and args.resume and receipt.is_file():
+                from tools.owod.training_panels import calibration_record
+                if read_json(receipt) != calibration_record(run, plan_path, args):
+                    raise ValueError('Panel calibration no longer matches this plan')
+                print(f'Verified completed panel calibration: {directory}', flush=True)
+                if args.prepare_panel_gnn:
+                    return 0
+                continue
             result = subprocess.run(run['command'], cwd=ROOT, env=env)
             if result.returncode:
                 return result.returncode
+            if args.training_panels:
+                from tools.owod.training_panels import calibration_record, write_once
+                write_once(receipt, calibration_record(run, plan_path, args))
+                if args.prepare_panel_gnn:
+                    return 0
             continue
         marker = directory / 'training_complete.json'
         command = list(run['command'])
@@ -522,15 +579,25 @@ def main(argv=None):
             result = subprocess.run(command, cwd=ROOT, env=env)
             if result.returncode:
                 return result.returncode
-        if args.full_10plus3:
+        if args.training_panels:
+            command = [sys.executable, '-m', 'tools.owod.panel_endpoint', '--directory', str(directory),
+                       '--training-panels', *args.training_panels, '--stage', str(stage),
+                       '--phase', run['phase'], '--protocol', plan['protocol']]
+            subprocess.run(command, cwd=ROOT, env=env, check=True)
+        elif args.full_10plus3:
             record_full_endpoint(root, run, plan['protocol'])
         if milestone and not g1_5_milestone(root, run, plan['g1_5']['milestone_floors'][stage]):
             write_json(root / 'g1_5_stopped.json', dict(task=stage + 1, reason='author_endpoint_below_milestone'))
             return 12
     if args.g1_5 or args.full_10plus3:
         calibrations = sum(r.get('kind') == 'calibration' for r in plan['runs'])
-        write_json(root / 'benchmark_complete.json', dict(protocol=plan['protocol'], phases=7, calibrations=calibrations,
-                                                         plan_sha256=file_sha256(plan_path)))
+        report = dict(protocol=plan['protocol'], phases=len(plan['runs'])-calibrations, calibrations=calibrations,
+                      plan_sha256=file_sha256(plan_path))
+        if args.training_panels:
+            from tools.owod.training_panels import SCOPE
+            report.update(**SCOPE, panel_sha256=plan['panel_sha256'], task1_reused=plan.get('task1_reused'),
+                          epochs_trained=plan['epochs_to_train'])
+        write_json(root / 'benchmark_complete.json', report)
     return 0
 
 
