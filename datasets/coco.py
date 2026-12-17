@@ -255,7 +255,8 @@ def build(image_set, args):
             ann_file = root / ann_file
     proposal_file = getattr(args, 'cat_proposals', '') if image_set == 'train' else ''
     rank_diagnostic = (bool(getattr(args, 'm_task2_rank_diagnostic_sha256', None))
-                       or (image_set == 'train' and getattr(args, 'screen_coverage_rank', False)))
+                       or (image_set == 'train' and (getattr(args, 'screen_coverage_rank', False)
+                                                    or getattr(args, 'full_task1_balance', None) is not None)))
     dataset = CocoDetection(img_folder, ann_file,
                             transforms=make_coco_transforms(
                                 image_set, getattr(args, 'lightweight', False),

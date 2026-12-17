@@ -252,6 +252,9 @@ def run(args: argparse.Namespace) -> int:
     dataset = build_calibration_dataset(resolve_image_root(args.manifest, checked_manifest), annotation,
                                         lightweight=args.lightweight)
     model, criterion = load_detector(args, args.checkpoint, device)
+    if getattr(checkpoint_args, 'full_task1_balance', None) is not None:
+        # Calibration has class-filtered probes, never Task 1 training metadata.
+        criterion.eval()
     criterion.active_class_ids = class_ids
     now = clock()
     timing['dataset_and_detector_load'] = now - started

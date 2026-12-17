@@ -9,6 +9,27 @@ G1_5_INCREMENT_EPOCHS = 50
 G1_5_FINETUNE_EPOCHS = 3
 G1_5_INCREMENT_LR = (5e-5, 5e-6)
 G1_5_FINETUNE_LR = (1.5e-5, 5e-7)
+FULL_INCREMENT_EPOCHS = 10
+
+
+def proposal_size_balance(fit, active_classes):
+    """G1-6-11 weights from ordinary released boxes before augmentation."""
+    dims = {im['id']: (im['width'], im['height']) for im in fit['images']}
+    counts = [0, 0, 0]
+    for ann in fit['annotations']:
+        if ann.get('iscrowd') or ann.get('ignore') or ann.get('difficult'):
+            continue
+        if ann['category_id'] not in active_classes:
+            raise ValueError('Unexpected unreleased category in proposal fit')
+        width, height = dims[ann['image_id']]
+        x, y, w, h = ann['bbox']
+        if max(x, 0) >= min(x + w, width) or max(y, 0) >= min(y + h, height):
+            continue
+        counts[int(w * h >= 32**2) + int(w * h >= 96**2)] += 1
+    if min(counts) <= 0:
+        raise ValueError('Missing released proposal size group')
+    scale = sum(counts) / sum(math.sqrt(n) for n in counts)
+    return dict(counts=counts, weights=[scale / math.sqrt(n) for n in counts])
 
 
 def fit_finetune_lr_source(args, plan):
@@ -218,7 +239,21 @@ def configure_run(args):
         raise ValueError('Decoder/bbox LR multiplier must be in (0, 1] and requires decoder-bbox when reduced')
     screening_branch = getattr(args, 'screen_branch_checkpoint', '') and getattr(args, 'screen_author_eval', False)
     fit_branch = getattr(args, 'owod_fit_diagnostic', None) and opens_decoder
-    formal_candidate = getattr(args, 'g1_5', False)
+    short = getattr(args, 'full_10plus3', False)
+    formal_candidate = getattr(args, 'g1_5', False) or (short and args.owod_discovery)
+    if short:
+        ft = args.owod_phase == 'finetune'
+        epochs = G1_5_FINETUNE_EPOCHS if ft else FULL_INCREMENT_EPOCHS
+        rates = G1_5_FINETUNE_LR if ft else G1_5_INCREMENT_LR
+        if (args.g1_5 or not args.owod_manifest or args.owod_stage not in range(4)
+                or args.owod_recipe != 'ow-detr-paper' or not args.backbone_weights
+                or args.owod_screening or getattr(args, 'owod_fit_diagnostic', None) or args.skip_eval
+                or args.seed != 42 or args.batch_size != 1 or args.sgd or args.pause_after_epochs
+                or (args.epochs, args.lr_drop, args.eval_interval) != (epochs, epochs, epochs)
+                or (args.lr, args.lr_backbone) != rates or args.num_queries != 100
+                or args.paper_baseline or args.with_tree or args.discovery_warmup != 1
+                or (not args.owod_discovery and (args.graph_routed_adapter or args.old_class_distillation))):
+            raise ValueError('Expected the full-data 10+3 discovery or control plan')
     if getattr(args, 'g1_6_bank', False):
         if (formal_candidate or not args.owod_manifest or not args.owod_discovery or args.owod_stage != 0
                 or args.owod_phase != 'increment' or not args.owod_screening or getattr(args, 'masks', False)):
@@ -228,7 +263,7 @@ def configure_run(args):
     if formal_candidate:
         stage = args.owod_stage
         finetune = args.owod_phase == 'finetune'
-        epochs = G1_5_FINETUNE_EPOCHS if finetune else G1_5_INCREMENT_EPOCHS
+        epochs = G1_5_FINETUNE_EPOCHS if finetune else (FULL_INCREMENT_EPOCHS if short else G1_5_INCREMENT_EPOCHS)
         rates = G1_5_FINETUNE_LR if finetune else G1_5_INCREMENT_LR
         if (not args.owod_manifest or stage not in range(4) or args.owod_recipe != 'ow-detr-paper'
                 or not args.owod_discovery or not args.graph_routed_adapter or instance_mode != 'matched'
@@ -238,8 +273,8 @@ def configure_run(args):
                 or args.distill_class_coef != 2. or args.distill_bbox_coef != 5. or decoder_bbox_lr_mult != 1.
                 or (args.epochs, args.lr_drop, args.eval_interval) != (epochs, epochs, epochs)
                 or (args.lr, args.lr_backbone) != rates):
-            raise ValueError('G1-5 requires the locked full-data candidate schedule')
-        args.discovery_duplicate_novelty_iou = .5 if stage == 0 else None
+            raise ValueError('Expected the locked full-data discovery schedule')
+        args.discovery_duplicate_novelty_iou = .5 if stage == 0 and not short else None
         args.discovery_ambiguous_objectness_weight = 1.
     if opens_decoder and not (
             (formal_candidate and localization == 'decoder-bbox') or
@@ -368,6 +403,9 @@ def configure_run(args):
     args.backbone_weights_sha256 = file_sha256(Path(args.backbone_weights)) if args.backbone_weights else None
     args.owod_evaluation = manifest['evaluation']
     args.owod_protocol = manifest['protocol']
+    if short:
+        args.full_task1_balance = (proposal_size_balance(read_json(expected_train), record['classes'])
+                                   if args.owod_discovery and args.owod_stage == 0 else None)
     if getattr(args, 'screen_coverage_rank', False) and args.owod_protocol != 'm-owodb':
         raise ValueError('Coverage ranking is registered for M-OWODB only')
     args.owod_max_detections = 50 if (manifest['protocol'] == 's-owodb'
@@ -467,7 +505,6 @@ def configure_run(args):
             raise ValueError('Task 2 must initialize from the pinned common parent')
     if getattr(args, 'owod_screening', '') and not fit:
         from tools.owod.screening_data import screening_files
-        from tools.owod.protocol import read_json
         _, screen_files = screening_files(Path(args.owod_manifest), Path(args.owod_screening), args.owod_stage)
         screen = read_json(Path(args.owod_screening))
         if exposure and not screen.get('exposure_first_source_ids'):
@@ -616,8 +653,17 @@ def validate_checkpoint(args, checkpoint, resume=False):
         raise ValueError('Checkpoint belongs to an old/custom/different benchmark manifest')
     if getattr(saved, 'owod_recipe', None) != args.owod_recipe:
         raise ValueError('Training recipe changed within the checkpoint chain')
-    formal_candidate = getattr(args, 'g1_5', False)
-    if getattr(saved, 'g1_5', False) != formal_candidate:
+    short = getattr(args, 'full_10plus3', False)
+    if short != getattr(saved, 'full_10plus3', False):
+        raise ValueError('The 10+3 chain requires its own full-data checkpoints')
+    if short:
+        expected_epochs = G1_5_FINETUNE_EPOCHS if saved.owod_phase == 'finetune' else FULL_INCREMENT_EPOCHS
+        if saved.epochs != expected_epochs or saved.seed != args.seed or saved.world_size != 2 or saved.batch_size != 1:
+            raise ValueError('Changed 10+3 checkpoint budget')
+        if resume and saved.full_task1_balance != args.full_task1_balance:
+            raise ValueError('Changed full-data proposal weights on resume')
+    formal_candidate = getattr(args, 'g1_5', False) or (short and args.owod_discovery)
+    if getattr(saved, 'g1_5', False) != getattr(args, 'g1_5', False):
         raise ValueError('G1-5 checkpoints must stay within their formal chain')
     if bool(getattr(saved, 'g1_6_bank', False)) != bool(getattr(args, 'g1_6_bank', False)):
         raise ValueError('G1-6 bank setting changed within the checkpoint chain')
@@ -719,7 +765,6 @@ def validate_checkpoint(args, checkpoint, resume=False):
         raise ValueError('Backbone pretraining changed within the checkpoint chain')
     if resume:
         if getattr(args, 'initialization_audit', ''):
-            from tools.owod.protocol import read_json
             proof = read_json(Path(args.initialization_audit))
             if getattr(saved, 'initialization_sha256', None) != proof['model_sha256']:
                 raise ValueError('Checkpoint differs from paired initialization proof')

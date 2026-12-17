@@ -145,6 +145,8 @@ def get_args_parser():
     parser.add_argument('--owod-phase', choices=('increment', 'finetune'), default='increment')
     parser.add_argument('--owod-recipe', choices=('ore-paper', 'ow-detr-paper'), default=None)
     parser.add_argument('--g1-5', action='store_true', help='Use the locked G1-5 formal candidate')
+    parser.add_argument('--full-10plus3', action='store_true',
+                        help='Full-data G1-6-11 or control, 10 increment and 3 balanced epochs')
     parser.add_argument('--g1-6-bank', action='store_true',
                         help='G1-6-2 diagnostic: replay a persistent per-image pseudo-unknown bank in Task 1')
     parser.add_argument('--backbone-weights', default='',
@@ -388,6 +390,8 @@ def main(args, *, bbox_observer=None, bbox_observer_factory=None):
     if args.paper_baseline == 'cat' and not Path(args.cat_proposals).is_file():
         raise ValueError('CAT requires an existing --cat-proposals file')
     utils.init_distributed_mode(args)
+    if getattr(args, 'full_10plus3', False) and utils.get_world_size() != 2:
+        raise ValueError('The full 10+3 plan uses two ranks of batch one')
     args.training_runtime = {
         'version': 3, 'worker_start_method': 'spawn' if args.num_workers > 0 else 'none',
         'persistent_workers': False, 'checkpoint_save': 'atomic-replace',
@@ -871,7 +875,8 @@ def main(args, *, bbox_observer=None, bbox_observer_factory=None):
             lr_scheduler.step(lr_scheduler.last_epoch)
             args.start_epoch = checkpoint['epoch'] + 1
         # check the resumed model
-        if not args.eval and not getattr(args, 'skip_eval', False):
+        if (not args.eval and not getattr(args, 'skip_eval', False)
+                and (not getattr(args, 'full_10plus3', False) or args.start_epoch == args.epochs)):
             test_stats, coco_evaluator = evaluate(
                 model, criterion, postprocessors, data_loader_val, base_ds, device, args.output_dir,
                 owod_known_class_ids=args.owod_known_class_ids,
@@ -906,7 +911,7 @@ def main(args, *, bbox_observer=None, bbox_observer_factory=None):
     if args.output_dir and utils.is_main_process():
         structured_log = experiment_log_path(output_dir, "metrics.jsonl")
         prepare_log_file(structured_log, append=bool(args.resume))
-        if (args.initialization_audit or args.screen_author_eval) and resumed_test_stats is not None:
+        if (args.initialization_audit or args.screen_author_eval or getattr(args, 'full_10plus3', False)) and resumed_test_stats is not None:
             from tools.owod.paired_initialization import recover_final_evaluation
             recover_final_evaluation(structured_log, args, resumed_test_stats, n_parameters,
                                      checkpoint.get('pseudo_training_stats', {}))
@@ -974,7 +979,7 @@ def main(args, *, bbox_observer=None, bbox_observer_factory=None):
                 value = train_stats.get(key, 0)
                 if not math.isfinite(value) or value <= 0:
                     raise ValueError(f'Inactive or invalid shortlist localization: {key}')
-        if getattr(args, 'screen_within_class_rank', False) and epoch >= criterion.warmup:
+        if getattr(criterion, 'within_class_rank', False) and epoch >= criterion.warmup:
             for key in ('within_class_unknown_pairs_unscaled', 'within_class_known_pairs_unscaled',
                         'loss_within_class_rank'):
                 if not train_stats.get(key, 0) > 0:

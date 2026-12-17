@@ -893,10 +893,21 @@ def build_discovery_postprocessor(args):
         min_same_class_iou = .70 if getattr(args, 'task2_refill_same_class_overlap', False) else None
         return UnknownRefillScore(protected_ids=args.owod_current_class_ids,
                                   min_same_class_iou=min_same_class_iou, **options)
-    return DiscoveryPostProcess(representative_refill=getattr(args, 'g1_5', False), **options)
+    refill = getattr(args, 'g1_5', False) or getattr(args, 'full_10plus3', False)
+    return DiscoveryPostProcess(representative_refill=refill, **options)
 
 
 def build(args):
+    balance = getattr(args, 'full_task1_balance', None)
+    if balance is not None:
+        # Reuse the exact G1-6-11 loss switches locally. Checkpoints retain
+        # the full-data recipe identity, with no screening subset or flags.
+        args = copy.copy(args)
+        args.screen_coverage_rank = args.screen_detach_rank_features = True
+        args.screen_unknown_rank = args.screen_matched_rank = True
+        args.screen_detach_matched_objectness = args.screen_isolate_proposal_balance = True
+        args.screen_proposal_size_weights = balance['weights']
+        args.screen_level_alignment = args.screen_within_class_rank = True
     base, criterion, _ = build_base(args)
     model = DiscoveryDetector(base, args)
     criterion = DiscoveryCriterion(criterion, model, args)

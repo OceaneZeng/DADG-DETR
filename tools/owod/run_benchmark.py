@@ -17,8 +17,8 @@ if str(ROOT) not in sys.path:
 
 from tools.owod.protocol import file_sha256, read_json, resolve_image_root, stage_files
 from tools.owod.screening_data import write_json
-from tools.owod.strict_setting import (G1_5_FINETUNE_EPOCHS, G1_5_FINETUNE_LR, G1_5_INCREMENT_EPOCHS,
-                                       G1_5_INCREMENT_LR)
+from tools.owod.strict_setting import (FULL_INCREMENT_EPOCHS, G1_5_FINETUNE_EPOCHS, G1_5_FINETUNE_LR,
+                                       G1_5_INCREMENT_EPOCHS, G1_5_INCREMENT_LR)
 
 
 G1_5_MILESTONES = {
@@ -73,7 +73,13 @@ def build_plan(args):
         raise FileNotFoundError(args.backbone_weights)
     image_root = resolve_image_root(args.manifest, manifest)
     method = getattr(args, 'method', 'control')
-    formal_candidate = getattr(args, 'g1_5', False)
+    short = getattr(args, 'full_10plus3', False)
+    formal_candidate = getattr(args, 'g1_5', False) or (short and method == 'discovery')
+    if short and (getattr(args, 'g1_5', False) or method not in ('control', 'discovery')
+                  or args.recipe != 'ow-detr-paper' or args.finetune_epochs is not None
+                  or task1_only or screening or args.seed != 42 or args.nproc_per_node != 2
+                  or args.batch_size != 1 or getattr(args, 'control_lr_scale', 1.) != 1.):
+        raise ValueError('Full 10+3 requires a fresh four-task discovery or control plan with two ranks of batch 1')
     protected_refill = getattr(args, 'task2_protected_refill', False)
     refill_same_class_overlap = getattr(args, 'task2_refill_same_class_overlap', False)
     if refill_same_class_overlap and not protected_refill:
@@ -127,7 +133,9 @@ def build_plan(args):
                 or getattr(args, 'graph_localization', 'frozen') != 'frozen' or risk_mode != 'learned'
                 or args.seed != 42 or args.nproc_per_node != 2 or args.batch_size != 1):
             raise ValueError('G1-5 requires the complete matched focal discovery chain, seed 42 and two ranks of batch 1')
-        epochs, ft_epochs = G1_5_INCREMENT_EPOCHS, G1_5_FINETUNE_EPOCHS
+    if formal_candidate or short:
+        epochs = FULL_INCREMENT_EPOCHS if short else G1_5_INCREMENT_EPOCHS
+        ft_epochs = G1_5_FINETUNE_EPOCHS
         lr, ft_lr = G1_5_INCREMENT_LR[0], G1_5_FINETUNE_LR[0]
     if background_negative and not method.startswith('discovery'):
         raise ValueError('Discovery background negatives require discovery')
@@ -187,7 +195,7 @@ def build_plan(args):
             directory = args.output_dir / manifest['protocol'] / f'seed_{args.seed}' / f'stage_{stage}' / phase
             n_epochs = epochs if phase == 'increment' else ft_epochs
             n_lr = lr if phase == 'increment' else ft_lr
-            eval_interval = n_epochs if formal_candidate else 1
+            eval_interval = n_epochs if formal_candidate or short else 1
             command = [sys.executable]
             if args.nproc_per_node > 1:
                 command += ['-m', 'torch.distributed.run', '--standalone',
@@ -215,7 +223,7 @@ def build_plan(args):
                 command += ['--sgd', '--lr_backbone', str(n_lr)]
             else:
                 backbone_lr = n_lr / 10
-                if formal_candidate:
+                if formal_candidate or short:
                     backbone_lr = (G1_5_INCREMENT_LR if phase == 'increment' else G1_5_FINETUNE_LR)[1]
                 command += ['--weight_decay', '0.0001', '--lr_backbone', str(backbone_lr)]
             if args.backbone_weights:
@@ -246,8 +254,12 @@ def build_plan(args):
                            if c in set(record['active_classes']) - set(record['classes'])]
                     teacher_classes = record['classes'] if formal_candidate and phase == 'finetune' else old
                     command += ['--old-class-distillation', '--distill-old-class-ids', *map(str, teacher_classes)]
+            if short:
+                command += ['--full-10plus3']
+            elif formal_candidate:
+                command += ['--g1-5']
             if formal_candidate:
-                command += ['--g1-5', '--distill-class-coef', '2.0']
+                command += ['--distill-class-coef', '2.0']
             if method.startswith('discovery'):
                 if instance_mode != 'legacy':
                     command += ['--instance-mode', instance_mode]
@@ -313,7 +325,13 @@ def build_plan(args):
         }
     if risk_mode == 'disabled':
         result['interference_controller'] = 'disabled_no_interference_controller'
-    if formal_candidate:
+    if short:
+        result.update(recipe_source='Full author data, user-selected 10+3 schedule', paper_schedule=False,
+                      full_10plus3=dict(method=method, task1='G1-6-11' if formal_candidate else 'control',
+                                        later='G1-5' if formal_candidate else 'control', effective_batch_size=2,
+                                        seed=args.seed, increment_epochs=epochs, finetune_epochs=ft_epochs,
+                                        stop_on_score=False))
+    elif formal_candidate:
         result.update(recipe_source='G1-5 candidate using the OW-DETR detector schedule and the registered project optimizer',
                       g1_5=dict(source='G1-4c-inc-distill, balanced-finetune round 3',
                                 world_size=args.nproc_per_node, batch_per_gpu=args.batch_size,
@@ -342,6 +360,36 @@ def g1_5_milestone(root, run, floors):
     return passed
 
 
+def record_full_endpoint(root, run, protocol):
+    """Validate phase completion and record scores without gating the next task."""
+    directory = Path(run['output_dir'])
+    stage = run['stage']
+    epoch = run['epochs'] - 1
+    marker = read_json(directory / 'training_complete.json')
+    if marker.get('last_epoch') != epoch or not (directory / 'checkpoint.pth').is_file():
+        raise ValueError(f'Incomplete 10+3 phase: {directory}')
+    keys = ['current_ap50', 'known_ap50']
+    if stage:
+        keys.append('previous_ap50')
+    if stage < 3:
+        keys += ['u_recall', 'unknown_precision', 'unknown_predictions', 'unknown_gt', 'wi', 'a_ose', 'h_score']
+    rows = (json.loads(line) for line in reversed((directory / 'metrics.jsonl').read_text(encoding='utf-8').splitlines()))
+    row = next((r for r in rows if r.get('epoch') == epoch and 'test_owod_known_ap50' in r), None)
+    if not row or any(not math.isfinite(row.get('test_owod_' + key, math.nan)) for key in keys):
+        raise ValueError(f'Missing or non-finite author metrics: {directory}')
+    metrics = {key: row['test_owod_' + key] for key in keys}
+    final = stage == 0 or run['phase'] == 'finetune'
+    floors = G1_5_MILESTONES[protocol][stage] if final and stage < 2 else {}
+    report = dict(task=stage + 1, phase=run['phase'], epoch=epoch, task_endpoint=final,
+                  metrics=metrics, floors=floors, missed=[k for k, v in floors.items() if metrics[k] <= v],
+                  checkpoint_sha256=file_sha256(directory / 'checkpoint.pth'))
+    report_path = directory / 'endpoint.json'
+    if report_path.exists() and read_json(report_path) != report:
+        raise ValueError(f'Changed completed phase: {directory}')
+    write_json(report_path, report)
+    print(f'Full 10+3 endpoint: {json.dumps(report)}', flush=True)
+
+
 def get_args_parser():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('--manifest', required=True, type=Path)
@@ -368,6 +416,8 @@ def get_args_parser():
     parser.add_argument('--gpus', default='')
     parser.add_argument('--dry-run', action='store_true')
     parser.add_argument('--g1-5', action='store_true', help='Run the locked G1-5 formal candidate and milestone gates')
+    parser.add_argument('--full-10plus3', action='store_true',
+                        help='Full author data, G1-6-11 Task 1 or matched control, no score-based stop')
     parser.add_argument('--resume', action='store_true')
     parser.add_argument('--method', choices=('control', 'graph-adapter', 'discovery', 'discovery-scratch',
                                             'discovery-no-message'), default='control')
@@ -472,11 +522,14 @@ def main(argv=None):
             result = subprocess.run(command, cwd=ROOT, env=env)
             if result.returncode:
                 return result.returncode
+        if args.full_10plus3:
+            record_full_endpoint(root, run, plan['protocol'])
         if milestone and not g1_5_milestone(root, run, plan['g1_5']['milestone_floors'][stage]):
             write_json(root / 'g1_5_stopped.json', dict(task=stage + 1, reason='author_endpoint_below_milestone'))
             return 12
-    if args.g1_5:
-        write_json(root / 'benchmark_complete.json', dict(protocol=plan['protocol'], phases=7, calibrations=3,
+    if args.g1_5 or args.full_10plus3:
+        calibrations = sum(r.get('kind') == 'calibration' for r in plan['runs'])
+        write_json(root / 'benchmark_complete.json', dict(protocol=plan['protocol'], phases=7, calibrations=calibrations,
                                                          plan_sha256=file_sha256(plan_path)))
     return 0
 

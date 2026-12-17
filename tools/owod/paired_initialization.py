@@ -90,7 +90,8 @@ def audit_initialization(model, args):
 
 def recover_final_evaluation(log, args, stats, n_parameters, training_stats=None):
     """Recover checkpoint-before-evaluation interruption at the fixed pause."""
-    endpoint = args.epochs if getattr(args,'screen_author_eval',False) else args.pause_after_epochs
+    full_epoch = getattr(args, 'screen_author_eval', False) or getattr(args, 'full_10plus3', False)
+    endpoint = args.epochs if full_epoch else args.pause_after_epochs
     if not endpoint or args.start_epoch != endpoint:
         return
     text = Path(log).read_text(encoding='utf-8') if Path(log).is_file() else ''

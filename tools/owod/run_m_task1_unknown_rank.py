@@ -1,7 +1,6 @@
 """Compare discovery ranking and proposal supervision on sealed M Task 1 panels."""
 
 from argparse import ArgumentParser
-import math
 import os
 from pathlib import Path
 import subprocess
@@ -23,7 +22,7 @@ from tools.owod.run_m_task1_coverage_rank import candidate_args, compare, prefli
 from tools.owod.run_m_task1_pseudo_bank_pair import smoke
 from tools.owod.run_s_task1_fresh_reference import pin_json
 from tools.owod.screening_data import write_json
-from tools.owod.strict_setting import configure_run
+from tools.owod.strict_setting import configure_run, proposal_size_balance
 from tools.owod.trace_m_task1_unknown_misses import sealed_panels
 
 
@@ -34,23 +33,11 @@ ARMS = {'G1-6-5': 'unknown_rank', 'G1-6-6': 'joint_rank', 'G1-6-7': 'class_margi
 def proposal_size_weights(plan):
     """Normalize over ordinary released training instances before augmentation."""
     fit = read_json(verified(plan['fit']))
-    dims = {im['id']: (im['width'], im['height']) for im in fit['images']}
-    counts = [0, 0, 0]
-    for ann in fit['annotations']:
-        if ann.get('iscrowd') or ann.get('ignore') or ann.get('difficult'):
-            continue
-        if ann['category_id'] not in plan['active_classes']:
-            raise ValueError('Unexpected unreleased category in proposal fit')
-        width, height = dims[ann['image_id']]
-        x, y, w, h = ann['bbox']
-        if max(x, 0) >= min(x + w, width) or max(y, 0) >= min(y + h, height):
-            continue
-        counts[int(w * h >= 32**2) + int(w * h >= 96**2)] += 1
+    actual = proposal_size_balance(fit, plan['active_classes'])
     balance = plan['proposal_size_balance']
-    if counts != balance['counts'] or min(counts) <= 0:
+    if actual['counts'] != balance['counts']:
         raise ValueError('Changed training-source size counts')
-    scale = sum(counts) / sum(math.sqrt(n) for n in counts)
-    weights = [scale / math.sqrt(n) for n in counts]
+    weights = actual['weights']
     if weights != balance['weights']:
         raise ValueError('Changed proposal size weights')
     return weights

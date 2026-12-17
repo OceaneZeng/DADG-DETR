@@ -95,6 +95,26 @@ Set `GPU_UUID` to the verified idle RTX 3090 UUID before launch. For the `0.0`
 arm, use `rank-0` in the run name and launcher argument. The result is written
 to `comparison.json` in the corresponding run directory.
 
+### Full-data G1-6-11 and matching control
+
+Use `run_benchmark.py --full-10plus3` with the author manifest, DINO R50,
+`--recipe ow-detr-paper --seed 42 --nproc-per-node 2 --batch-size 1
+--activation-checkpointing` and a new output root for each chain. The recipe
+selects the detector and evaluation settings. The training budget is reduced
+to 10 increment epochs per task and three balanced epochs for Tasks 2–4.
+
+For the main method add `--method discovery --instance-mode matched
+--discovery-scoring focal`. Task 1 uses G1-6-11 with size weights computed on
+released Task 1 training boxes. Task 2 inherits the trained detector. The
+remaining phases use the G1-5 adapter, calibration and distillation settings.
+Use `--method control` for plain Deformable DETR on the same schedule.
+Start each protocol independently. Never initialize from a screening run.
+
+Each phase writes `endpoint.json`. Report Task 1 after increment and Tasks
+2–4 after balanced finetuning. Paper scores are recorded for comparison and
+do not stop the chain. Use `--resume` only with the original plan and valid
+checkpoints. The root `benchmark_complete.json` records the plan digest.
+
 ### G1-5 formal chain
 
 `run_benchmark.py --g1-5` uses the selected G1-4c weaker-distillation arm.
