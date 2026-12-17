@@ -12,6 +12,7 @@ import argparse
 import copy
 import datetime
 import json
+import math
 import random
 import time
 from pathlib import Path
@@ -967,6 +968,12 @@ def main(args, *, bbox_observer=None, bbox_observer_factory=None):
                 off_neighborhood_basis=off_neighborhood_basis,
                 off_projection_coef=args.off_projection_coef,
                 discovery_teacher=discovery_teacher, runtime_profile=runtime_profile)
+        if getattr(args, 'screen_shortlist_localization', False):
+            for key in ('shortlist_localization_eligible_unscaled', 'shortlist_localization_supported_unscaled',
+                        'loss_shortlist_localization'):
+                value = train_stats.get(key, 0)
+                if not math.isfinite(value) or value <= 0:
+                    raise ValueError(f'Inactive or invalid shortlist localization: {key}')
         if getattr(args, 'screen_within_class_rank', False) and epoch >= criterion.warmup:
             for key in ('within_class_unknown_pairs_unscaled', 'within_class_known_pairs_unscaled',
                         'loss_within_class_rank'):

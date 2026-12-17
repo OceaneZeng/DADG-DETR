@@ -25,14 +25,19 @@ from tools.owod.validate_m_task1_independent_panels import PANELS
 ARM = 'within_class_rank'
 
 
-def arguments(base, output, device):
+def arguments(base, output, device, arm=ARM):
     args = model_args(base, output, CANDIDATE, device)
-    args.screen_within_class_rank = True
-    args.output_dir = str(output / ARM / 'increment')
+    if arm == ARM:
+        args.screen_within_class_rank = True
+    elif arm == 'shortlist_localization':
+        args.screen_shortlist_localization = True
+    else:
+        raise ValueError('Unexpected screening objective')
+    args.output_dir = str(output / arm / 'increment')
     return args
 
 
-def references(plan):
+def references(plan, coefficient=UNKNOWN_RANK_WEIGHT):
     base = read_json(verified(plan['source_plan']))
     previous = read_json(verified(plan['source_comparison']))
     pre = read_json(verified(plan['source_preflight']))
@@ -46,7 +51,7 @@ def references(plan):
             or pre['torch_version'] != str(torch.__version__) or pre['split'] != base['split_receipt']
             or previous['passed'] or previous['formal'] or previous['author_test_evaluations']
             or plan['budget'] != base['budget'] or plan['gates'] != base['gates']
-            or plan['coefficient'] != UNKNOWN_RANK_WEIGHT or base['formal'] or base['author_test_evaluations']):
+            or plan['coefficient'] != coefficient or base['formal'] or base['author_test_evaluations']):
         raise ValueError('Changed comparison, prior identity, schedule or supervision')
     for arm, key in ((CONTROL, 'source_dispatch'), (CANDIDATE, 'source_plan')):
         endpoint = read_json(verified(plan['endpoints'][arm]))
@@ -70,8 +75,9 @@ def references(plan):
     return base, pre, previous
 
 
-def main():
-    parser = ArgumentParser(description=__doc__)
+def run_screen(roadmap_id, arm, coefficient, fields, warmup, description):
+    """Share the sealed 10r inputs, initialization, native evaluator and gates."""
+    parser = ArgumentParser(description=description)
     parser.add_argument('--plan', type=Path, required=True)
     parser.add_argument('--plan-sha256', required=True)
     parser.add_argument('--output', type=Path, required=True)
@@ -80,7 +86,8 @@ def main():
     output = cli.output.resolve()
     plan = read_json(verified(dict(path=cli.plan, sha256=cli.plan_sha256)))
     commit = subprocess.check_output(['git', 'rev-parse', 'HEAD'], text=True).strip()
-    if (plan['commit'] != commit or plan['run_id'] != output.name or plan['roadmap_id'] != 'G1-6-11'
+    if (plan['commit'] != commit or plan['run_id'] != output.name or plan['roadmap_id'] != roadmap_id
+            or plan['active_arm'] != arm
             or plan['gpu_uuid'] != os.environ.get('CUDA_VISIBLE_DEVICES') or plan['gpu_count'] != 1
             or (plan['protocol'], plan['task'], plan['formal'], plan['author_test_evaluations'])
             != ('m-owodb', 1, False, 0)):
@@ -89,14 +96,14 @@ def main():
     with FileLock(str(output / 'screen.lock'), timeout=0):
         if (output / 'comparison.json').exists():
             raise ValueError('Completed comparison already exists')
-        base, pre, prior = references(plan)
+        base, pre, prior = references(plan, coefficient)
         receipt = dict(identity, screening=pre['screening'], panels=pre['panels'], split=pre['split'])
         if cli.preflight:
             split = make_screen(verified(base['manifest']), verified(base['design']['original_known_holdout']),
                                 output / 'screen')
             if split != pre['split']:
                 raise ValueError('Fresh split changed')
-            actual = preflight_arm(base, CONTROL, output, args=arguments(base, output, 'cpu'))
+            actual = preflight_arm(base, CONTROL, output, args=arguments(base, output, 'cpu', arm))
             if actual != pre['screening']:
                 raise ValueError('Initial weights, training images or holdout changed')
             pin_json(output / 'preflight.json', receipt)
@@ -105,24 +112,30 @@ def main():
         if read_json(output / 'preflight.json') != receipt:
             raise ValueError('Preflight identity changed')
         smoke()
-        checkpoint, stats = train(base, output, receipt, args=arguments(base, output, 'cuda'))
-        with (output / ARM / 'increment' / 'metrics.jsonl').open() as stream:
+        checkpoint, stats = train(dict(base, roadmap_id=roadmap_id), output, receipt,
+                                  args=arguments(base, output, 'cuda', arm))
+        with (output / arm / 'increment' / 'metrics.jsonl').open() as stream:
             metrics = [json.loads(line) for line in stream]
-        for name in ('loss_within_class_rank', 'within_class_unknown_pairs_unscaled',
-                     'within_class_known_pairs_unscaled'):
+        for name in fields:
             values = [m['train_' + name] for m in metrics]
-            if values[0] != 0 or not all(x > 0 for x in values[1:]):
+            if any(x != 0 for x in values[:warmup]) or not all(0 < x < float('inf') for x in values[warmup:]):
                 raise ValueError(f'Unexpected warmup or inactive loss: {name}')
             stats[name + '_by_epoch'] = values
-        candidate = evaluate(base, output, receipt, ARM, checkpoint, stats)
+        candidate = evaluate(base, output, receipt, arm, checkpoint, stats)
         result = compare(prior[CONTROL], candidate, base['gates'])
         vs_previous = compare(prior[CANDIDATE], candidate, base['gates'])['deltas']
         pin_json(output / 'comparison.json', dict(identity, run_id=plan['run_id'], protocol='m-owodb',
                  task=1, formal=False, author_test_evaluations=0, gpu_uuid=plan['gpu_uuid'],
-                 arm_endpoint_round=10, control=prior[CONTROL], within_class_rank=candidate,
+                 arm_endpoint_round=10, control=prior[CONTROL], **{arm: candidate},
                  prior_comparison_sha256=plan['source_comparison']['sha256'],
                  deltas_vs_level_alignment=vs_previous, **result))
-        print('G1-6-11 fixed endpoint', result['checks'], result['deltas'], flush=True)
+        print(roadmap_id, 'fixed endpoint', result['checks'], result['deltas'], flush=True)
+
+
+def main():
+    run_screen('G1-6-11', ARM, UNKNOWN_RANK_WEIGHT,
+               ('loss_within_class_rank', 'within_class_unknown_pairs_unscaled',
+                'within_class_known_pairs_unscaled'), 1, __doc__)
 
 
 if __name__ == '__main__':

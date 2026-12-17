@@ -5,7 +5,7 @@ from torch import nn
 import torch.nn.functional as F
 from torchvision.ops import nms
 
-from util.box_ops import box_cxcywh_to_xyxy, box_iou
+from util.box_ops import box_cxcywh_to_xyxy, box_iou, generalized_box_iou
 from util.training_runtime import scale_gradient
 
 
@@ -15,10 +15,15 @@ COVERAGE_RANK_WEIGHT = 0.1
 COVERAGE_RANK_MARGIN = 0.1
 LEVEL_ALIGNMENT_WEIGHT = 0.1
 LEVEL_ALIGNMENT_IOU = 0.5
+SHORTLIST_LOCALIZATION_WEIGHT = 1.
+
+
+def encoder_shortlist(valid_ids, scores, capacity):
+    return valid_ids[scores[valid_ids].topk(min(len(valid_ids), capacity)).indices]
 
 
 def select_encoder_cells(boxes, valid_ids, scores, quota, shortlist_multiplier=12):
-    pool = valid_ids[scores[valid_ids].topk(min(len(valid_ids), quota * shortlist_multiplier)).indices]
+    pool = encoder_shortlist(valid_ids, scores, quota * shortlist_multiplier)
     keep = nms(box_cxcywh_to_xyxy(boxes[pool]).float(), scores[pool].float(), 0.6)[:quota]
     return pool[keep]
 
@@ -289,6 +294,44 @@ def level_alignment_loss(state, targets):
         loss = loss + (log_all - log_positive).sum()
     return dict(loss_level_alignment=loss / active.clamp_min(1),
                 level_alignment_supported=supported, level_alignment_active=active)
+
+
+def shortlist_localization_loss(state, targets):
+    """Regress one overlapping pre-NMS proposal for missed, dense-covered released objects."""
+    boxes = state['head_only_boxes']
+    loss = boxes.sum() * 0
+    eligible = boxes.new_zeros(())
+    supported = boxes.new_zeros(())
+    total = 0
+    capacity = state['chosen'].shape[1] * InstanceProposals.shortlist_multiplier
+    for row, target in enumerate(targets):
+        gt = box_cxcywh_to_xyxy(target['boxes'].float())
+        total += len(gt)
+        if not len(gt):
+            continue
+        with torch.no_grad():
+            valid = torch.where(state['valid'][row])[0]
+            if len(valid) <= capacity:
+                continue
+            pool = encoder_shortlist(valid, state['logits'][row], capacity)
+            overlap, _ = box_iou(gt, box_cxcywh_to_xyxy(state['boxes'][row].float()))
+            shortlist = overlap[:, pool]
+            missed = (target['source_ordinary'] & (target['source_box_area'] < 96**2)
+                      & (overlap[:, valid].amax(1) >= .5) & (shortlist.amax(1) < .5))
+            eligible += missed.sum()
+            # All released objects compete for ownership, including large ones.
+            owner = shortlist.argmax(0)
+            owned = owner[None] == torch.arange(len(gt), device=gt.device)[:, None]
+            best, position = shortlist.masked_fill(~owned, 0.).max(1)
+            use = missed & (best > 0)
+            cells = pool[position[use]]
+            supported += use.sum()
+        if len(cells):
+            # Only the existing offset head receives the extra gradient.
+            pred = box_cxcywh_to_xyxy(boxes[row, cells].float())
+            loss = loss + (1. - generalized_box_iou(pred, gt[use]).diagonal()).sum()
+    return dict(loss_shortlist_localization=loss / max(1, total),
+                shortlist_localization_eligible=eligible, shortlist_localization_supported=supported)
 
 
 def geometry_losses(state, targets, *, supervise_extent=False, supervise_quality=False, category_weights=None,

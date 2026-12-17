@@ -416,6 +416,7 @@ class DiscoveryCriterion(nn.Module):
         self.supervise_small_box_quality = getattr(args, 'screen_small_box_quality_rank', False)
         self.coverage_rank = getattr(args, 'screen_coverage_rank', False)
         self.level_alignment = getattr(args, 'screen_level_alignment', False)
+        self.shortlist_localization = getattr(args, 'screen_shortlist_localization', False)
         self.unknown_rank = getattr(args, 'screen_unknown_rank', False)
         self.matched_rank = getattr(args, 'screen_matched_rank', False)
         self.within_class_rank = getattr(args, 'screen_within_class_rank', False)
@@ -432,6 +433,9 @@ class DiscoveryCriterion(nn.Module):
         if self.level_alignment:
             from .instance_proposals import LEVEL_ALIGNMENT_WEIGHT
             self.weight_dict['loss_level_alignment'] = LEVEL_ALIGNMENT_WEIGHT
+        if self.shortlist_localization:
+            from .instance_proposals import SHORTLIST_LOCALIZATION_WEIGHT
+            self.weight_dict['loss_shortlist_localization'] = SHORTLIST_LOCALIZATION_WEIGHT
         self.current_rank_classes = None
         if getattr(args, 'm_task2_positive_rank', False):
             if (not getattr(args, 'm_task2_rank_diagnostic_sha256', None) or args.owod_protocol != 'm-owodb'
@@ -690,6 +694,9 @@ class DiscoveryCriterion(nn.Module):
             if self.training and self.level_alignment:
                 from .instance_proposals import level_alignment_loss
                 losses.update(level_alignment_loss(outputs['geometry'], targets))
+            if self.training and self.shortlist_localization:
+                from .instance_proposals import shortlist_localization_loss
+                losses.update(shortlist_localization_loss(outputs['geometry'], targets))
             if len(labels):
                 from .instance_transfer import paired_iou
                 gt_boxes = torch.cat([t['boxes'][g] for t, (_,g) in zip(targets, indices)])
