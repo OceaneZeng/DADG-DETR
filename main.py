@@ -147,6 +147,8 @@ def get_args_parser():
     parser.add_argument('--owod-phase', choices=('increment', 'finetune'), default='increment')
     parser.add_argument('--owod-recipe', choices=('ore-paper', 'ow-detr-paper'), default=None)
     parser.add_argument('--g1-5', action='store_true', help='Use the locked G1-5 formal candidate')
+    parser.add_argument('--panel-task2-drop8', action='store_true',
+                        help='M training panels only: compare Task 2 with an increment LR drop after epoch 8.')
     parser.add_argument('--full-10plus3', action='store_true',
                         help='Full-data G1-6-11 or control, 10 increment and 3 balanced epochs')
     parser.add_argument('--g1-6-bank', action='store_true',

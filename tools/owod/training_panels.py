@@ -322,6 +322,32 @@ def calibration_record(run, plan_path, args):
                 completion_sha256=file_sha256(directory / 'calibration_complete.json'))
 
 
+def verify_task2_reference(plan, args):
+    """Validate the original 1x2 plan and its separately calibrated stage 0 before branching."""
+    branch = plan['task2_comparison']
+    path = verified(branch['reference_plan'], branch['reference_sha256'])
+    original = read_json(path)
+    if (path.parent == args.output_dir / 'm-owodb' / 'seed_42'
+            or original['protocol'] != 'm-owodb' or original.get('task2_comparison')
+            or original['panel_parent_sha256'] != PARENT
+            or any(original.get(k) != v for k, v in SCOPE.items())
+            or any(original[k] != plan[k] for k in ('manifest_sha256', 'panel_sha256',
+                       'backbone_weights_sha256', 'panel_layout', 'task1_reused', 'full_10plus3'))
+            or [(r['stage'], r['phase'], r['epochs']) for r in plan['runs']]
+            != [(1, 'increment', 10), (1, 'finetune', 3)]):
+        raise ValueError('M Task 2 comparison needs the matching original panel plan and a fresh directory')
+    source = verified(path.parent / 'benchmark_plan.json', original['prepared_panel_plan_sha256'])
+    calibration = original['runs'][0]
+    gnn = Path(branch['reused_stage0_gnn'])
+    if (calibration != read_json(source)['runs'][0] or calibration['phase'] != 'calibration'
+            or calibration['stage'] != 0 or gnn != Path(calibration['output_dir']) / 'gnn_stage0.pt'):
+        raise ValueError('Different stage 0 calibration source')
+    receipt = read_json(gnn.parent / 'panel_calibration.json')
+    if receipt != calibration_record(calibration, source, args) or receipt['source_sha256'] != PARENT:
+        raise ValueError('Stage 0 GNN or its calibration inputs changed')
+    branch['gnn_sha256'] = receipt['gnn_sha256']
+
+
 def verify_prepared_calibration(path, expected, single, args):
     """Bind a completed, pre-training M calibration to its original two-rank plan."""
     original = read_json(verified(path, args.prepared_panel_plan_sha256))

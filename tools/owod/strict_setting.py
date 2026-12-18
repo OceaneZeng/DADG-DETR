@@ -139,6 +139,12 @@ def fit_masked_finetune_source(args, plan):
 
 def configure_run(args):
     panels = getattr(args, 'training_panels', None)
+    drop8 = getattr(args, 'panel_task2_drop8', False)
+    if drop8 and not (panels and args.full_10plus3 and args.owod_discovery
+                      and args.owod_stage == 1 and args.owod_phase in ('increment', 'finetune')
+                      and args.batch_size == 2 and getattr(args, 'world_size', 1) == 1):
+        raise ValueError('Task 2 LR comparison requires the 1x2 M discovery panel run')
+    increment_drop8 = drop8 and args.owod_phase == 'increment'
     if panels and (not args.full_10plus3 or args.owod_screening or args.screen_author_eval
                    or args.g1_5 or getattr(args, 'owod_fit_diagnostic', None)):
         raise ValueError('Training-source panels require a dedicated 10+3 plan')
@@ -259,7 +265,7 @@ def configure_run(args):
                 or args.owod_screening or getattr(args, 'owod_fit_diagnostic', None) or args.skip_eval
                 or args.seed != 42 or args.batch_size not in ((1, 2) if panels else (1,))
                 or args.sgd or args.pause_after_epochs
-                or (args.epochs, args.lr_drop, args.eval_interval) != (epochs, epochs, epochs)
+                or (args.epochs, args.lr_drop, args.eval_interval) != (epochs, 8 if increment_drop8 else epochs, epochs)
                 or (args.lr, args.lr_backbone) != rates or args.num_queries != 100
                 or args.paper_baseline or args.with_tree or args.discovery_warmup != 1
                 or (not args.owod_discovery and (args.graph_routed_adapter or args.old_class_distillation))):
@@ -281,7 +287,7 @@ def configure_run(args):
                 or args.owod_screening or getattr(args, 'owod_fit_diagnostic', None) or args.skip_eval
                 or args.discovery_no_keep or args.task2_protected_refill or args.discovery_known_rank_coef != 0.
                 or args.distill_class_coef != 2. or args.distill_bbox_coef != 5. or decoder_bbox_lr_mult != 1.
-                or (args.epochs, args.lr_drop, args.eval_interval) != (epochs, epochs, epochs)
+                or (args.epochs, args.lr_drop, args.eval_interval) != (epochs, 8 if increment_drop8 else epochs, epochs)
                 or (args.lr, args.lr_backbone) != rates):
             raise ValueError('Expected the locked full-data discovery schedule')
         args.discovery_duplicate_novelty_iou = .5 if stage == 0 and not short else None
@@ -377,6 +383,8 @@ def configure_run(args):
         if manifest['protocol'] == 'm-owodb' and args.owod_discovery and args.owod_stage == 0:
             raise ValueError('M discovery must reuse the archived Task 1 checkpoint')
         args.owod_screening_sha256 = panels[1]
+        if drop8 and manifest['protocol'] != 'm-owodb':
+            raise ValueError('Task 2 LR comparison is limited to M-OWODB')
         args.formal = args.paper_comparable = False
         args.author_test_evaluations = 0
     else:
@@ -686,6 +694,8 @@ def validate_checkpoint(args, checkpoint, resume=False):
     if not archived_parent and short != getattr(saved, 'full_10plus3', False):
         raise ValueError('The 10+3 chain requires its own full-data checkpoints')
     if short and not archived_parent:
+        if getattr(args, 'panel_task2_drop8', False) != getattr(saved, 'panel_task2_drop8', False):
+            raise ValueError('Cannot mix Task 2 LR comparison and original panel weights')
         expected_epochs = G1_5_FINETUNE_EPOCHS if saved.owod_phase == 'finetune' else FULL_INCREMENT_EPOCHS
         if (saved.epochs != expected_epochs or saved.seed != args.seed
                 or not valid_10plus3_layout(panels, saved.world_size, saved.batch_size)

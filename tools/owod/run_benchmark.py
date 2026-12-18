@@ -36,6 +36,11 @@ G1_5_MILESTONES = {
 def build_plan(args):
     panels = getattr(args, 'training_panels', None)
     archived = getattr(args, 'panel_parent', None)
+    drop8 = getattr(args, 'panel_task2_drop8_from', None)
+    if drop8 and not (panels and archived and args.method == 'discovery'
+                      and (args.nproc_per_node, args.batch_size) == (1, 2)
+                      and not args.prepare_panel_gnn and not args.prepared_panel_plan_sha256):
+        raise ValueError('The Task 2 LR comparison requires a separate single-GPU M panel run')
     if panels:
         from tools.owod.training_panels import DINO, PARENT, SCOPE, panel_files, verified
         if not getattr(args, 'full_10plus3', False) or args.owod_screening or args.g1_5:
@@ -187,9 +192,13 @@ def build_plan(args):
     runs, previous = [], archived or shared
     stages = (range(1, 4) if archived else range(1) if task1_only else
               range(1, 2) if shared else range(2 if screening else 4))
+    if drop8:
+        stages = (1,)
     for stage in stages:
         gnn_checkpoint = None
-        if shared:
+        if drop8:
+            gnn_checkpoint = Path(drop8[0]).resolve().parent / 'gnn' / 'stage_0' / 'gnn_stage0.pt'
+        elif shared:
             gnn_checkpoint = shared_gnn
         elif method != 'control' and stage > 0 and risk_mode == 'learned':
             calibration_dir = args.output_dir / manifest['protocol'] / f'seed_{args.seed}' / 'gnn' / f'stage_{stage - 1}'
@@ -236,7 +245,7 @@ def build_plan(args):
                         '--num_queries', '100', '--dim_feedforward', '1024',
                         '--epochs', str(n_epochs), '--lr', str(n_lr),
                         '--batch_size', str(args.batch_size), '--num_workers', str(args.num_workers),
-                        '--seed', str(args.seed), '--lr_drop', str(max(1, n_epochs)),
+                        '--seed', str(args.seed), '--lr_drop', '8' if drop8 and phase == 'increment' else str(max(1, n_epochs)),
                         '--eval_interval', str(eval_interval)]
             if getattr(args, 'activation_checkpointing', False):
                 command += ['--activation-checkpointing']
@@ -284,6 +293,8 @@ def build_plan(args):
                     command += ['--old-class-distillation', '--distill-old-class-ids', *map(str, teacher_classes)]
             if short:
                 command += ['--full-10plus3']
+                if drop8:
+                    command += ['--panel-task2-drop8']
                 if panels:
                     command += ['--training-panels', *panels]
             elif formal_candidate:
@@ -382,6 +393,10 @@ def build_plan(args):
                 result['task1_reused']['training'] = '1x2 parent to 1x2 training. New optimizer each phase.'
         if getattr(args, 'prepared_panel_plan_sha256', None):
             result['prepared_panel_plan_sha256'] = args.prepared_panel_plan_sha256
+        if drop8:
+            result['task2_comparison'] = dict(reference_plan=str(Path(drop8[0]).resolve()),
+                                              reference_sha256=drop8[1], increment_lr_drop=8,
+                                              finetune_lr_drop=3, reused_stage0_gnn=str(gnn_checkpoint))
     return result
 
 
@@ -439,6 +454,8 @@ def get_args_parser():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('--manifest', required=True, type=Path)
     parser.add_argument('--training-panels', nargs=2, metavar=('SEAL', 'SHA256'))
+    parser.add_argument('--panel-task2-drop8-from', nargs=2, metavar=('PLAN', 'SHA256'),
+                        help='Run M Task 2 only, reusing the original stage 0 GNN and dropping LR after epoch 8.')
     parser.add_argument('--panel-parent', help='Verified archived M discovery Task 1 checkpoint')
     parser.add_argument('--prepare-panel-gnn', action='store_true',
                         help='Stop after single-device M panel calibration. Resume the same plan for training.')
@@ -532,6 +549,9 @@ def main(argv=None):
     plan = build_plan(args)
     root = args.output_dir / plan['protocol'] / f'seed_{args.seed}'
     plan_path = root / 'benchmark_plan.json'
+    if args.panel_task2_drop8_from:
+        from tools.owod.training_panels import verify_task2_reference
+        verify_task2_reference(plan, args)
     if args.prepared_panel_plan_sha256:
         from tools.owod.training_panels import verify_prepared_calibration
         prior = argparse.Namespace(**vars(args))
@@ -625,6 +645,8 @@ def main(argv=None):
             from tools.owod.training_panels import SCOPE
             report.update(**SCOPE, panel_sha256=plan['panel_sha256'], task1_reused=plan.get('task1_reused'),
                           epochs_trained=plan['epochs_to_train'])
+            if 'task2_comparison' in plan:
+                report.update(task2_comparison=plan['task2_comparison'], tasks_trained=[2])
         write_json(root / 'benchmark_complete.json', report)
     return 0
 

@@ -23,6 +23,34 @@ def payload(names):
 
 
 class IsolationTests(unittest.TestCase):
+    def test_task2_comparison_reuses_only_the_bound_stage0_calibration(self):
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            gnn = root / 'gnn' / 'stage_0'
+            first = dict(phase='calibration', stage=0, output_dir=str(gnn))
+            prepared = panels.write_once(root / 'benchmark_plan.json', dict(runs=[first]))
+            receipt = dict(gnn_sha256=digest('stage0'), source_sha256=panels.PARENT)
+            panels.write_once(gnn / 'panel_calibration.json', receipt)
+            ref = root / 'benchmark_plan_1x2.json'
+            common = dict(**panels.SCOPE, protocol='m-owodb', panel_parent_sha256=panels.PARENT,
+                          manifest_sha256=digest('manifest'), panel_sha256=digest('seal'),
+                          backbone_weights_sha256=panels.DINO, panel_layout={'world_size': 1},
+                          task1_reused={'epoch': 10}, full_10plus3={'method': 'discovery'})
+            ref_sha = panels.write_once(ref, dict(**common, prepared_panel_plan_sha256=prepared, runs=[first]))
+            branch = dict(reference_plan=str(ref), reference_sha256=ref_sha,
+                          reused_stage0_gnn=str(gnn / 'gnn_stage0.pt'))
+            plan = dict(**common, task2_comparison=branch,
+                        runs=[dict(stage=1, phase='increment', epochs=10),
+                              dict(stage=1, phase='finetune', epochs=3)])
+            args = SimpleNamespace(output_dir=root / 'comparison')
+            with patch.object(panels, 'calibration_record', return_value=receipt) as check:
+                panels.verify_task2_reference(plan, args)
+                self.assertEqual(branch['gnn_sha256'], receipt['gnn_sha256'])
+                check.return_value = dict(receipt, gnn_sha256=digest('wrong'))
+                with self.assertRaisesRegex(ValueError, 'GNN'):
+                    panels.verify_task2_reference(plan, args)
+            self.assertEqual(file_sha256(ref), ref_sha)
+
     def test_panel_single_gpu_keeps_effective_batch_two(self):
         self.assertTrue(valid_10plus3_layout(True, 1, 2))
         self.assertTrue(valid_10plus3_layout(True, 2, 1))
