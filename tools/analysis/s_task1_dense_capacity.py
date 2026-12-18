@@ -6,7 +6,7 @@ from hashlib import sha256
 from itertools import combinations
 from pathlib import Path
 
-from tools.owod.prepare_s_task1_diagnostic_rosters import checked
+from tools.owod.diagnostics.prepare_s_task1_diagnostic_rosters import checked
 from tools.owod.protocol import file_sha256, resolve_image_root
 from tools.owod.screening_data import write_json
 

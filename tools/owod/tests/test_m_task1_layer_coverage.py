@@ -1,6 +1,6 @@
 import pytest
 
-from tools.owod.trace_m_task1_layer_coverage import STAGES, last_coverage, size_bucket, verify_trace
+from tools.owod.diagnostics.trace_m_task1_layer_coverage import STAGES, last_coverage, size_bucket, verify_trace
 
 
 def row(area, **ious):

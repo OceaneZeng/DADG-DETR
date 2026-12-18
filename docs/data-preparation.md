@@ -14,7 +14,7 @@
 M 可使用 [ORE 作者数据入口](https://drive.google.com/drive/folders/1S5L-YmIiFMAKTs6nHMorB0Osz5iWI31k)
 的完整发布版，或依据已核验的作者转换代码从 VOC/COCO2017 重建。
 2026-10-10 已确认官方仓库包含 COCO JSON→XML 转换器，具体规则和覆盖核查见
-[ORE 源码审计](ore-source-audit.md)。重建入口为 `tools/owod/prepare_ore.py`，
+[ORE 源码审计](notes/ore-source-audit.md)。重建入口为 `tools/owod/prepare_ore.py`，
 下载入口不会自动执行该重建。
 COCO2017 单独不足以构造 M 的 VOC Task 1。
 

@@ -12,8 +12,8 @@ import torch
 from models.ops.functions.ms_deform_attn_func import MSDA
 from tools.analysis.m_task2_size_frozen_readout import summarize, trace_panel
 from tools.owod.gnn_calibration import load_detector
-from tools.owod.prepare_m_task2_score_holdout import ordinary
-from tools.owod.prepare_s_task1_diagnostic_rosters import checked
+from tools.owod.diagnostics.prepare_m_task2_score_holdout import ordinary
+from tools.owod.diagnostics.prepare_s_task1_diagnostic_rosters import checked
 from tools.owod.protocol import file_sha256, resolve_image_root
 from tools.owod.screening_data import write_json
 

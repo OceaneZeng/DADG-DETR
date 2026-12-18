@@ -11,7 +11,7 @@
 ## 方法与验收
 
 - 检测器沿用 Deformable DETR；方法改造围绕未知目标发现、未知→已知学习及旧类保持，不能仅以抗遗忘替代 OWOD 目标。保持 GNN、adapter、联合目标的作用与实际代码对应，不为解释旧图而悄悄换回历史方法。
-- 论文、架构图和实现必须一致；说明模块输入输出、衔接及训练位置。具体模块名称、参数冻结、路由与评分以当前方法文档和运行配置为准，不能把旧三模块名称或某次诊断设定当成永久架构。按需阅读 [图路由适配](docs/graph-routed-adaptation.md)、[发现与转化](docs/owod-discovery-transition-design.md) 和对应版本说明。
+- 论文、架构图和实现必须一致；说明模块输入输出、衔接及训练位置。具体模块名称、参数冻结、路由与评分以当前方法文档和运行配置为准，不能把旧三模块名称或某次诊断设定当成永久架构。按需阅读 [图路由适配](docs/notes/graph-routed-adaptation.md)、[发现与转化](docs/notes/owod-discovery-transition-design.md) 和对应版本说明。
 - 外部对照选择真实 OWOD 方法，与本方法核对相同的数据协议和评测口径；内部 control、消融、本地方法重实现及作者源码复现分别标明。复现数据协议不等于复现 ORE/OW-DETR 模型或论文数值；架构、优化器、预训练、微调日程及未知监督单独归因，原文未给的超参数不自行补成“论文设定”。
 - 效果验收使用实际评估的 Previous / Current / Known AP50，以及有未知类时的 U-Recall、WI@recall=0.8、A-OSE；H-Score 是项目附加指标，Task 4 不报未知指标。明确作者 VOC 评测约定及 AP 版本，不能换用 COCO 101 点 AP50。机制测试、loss、局部覆盖或小数据拟合通过，不能证明全量 AP 提升。
 
@@ -37,7 +37,7 @@ python tools/owod/manage_data.py --help
 python tools/owod/run_benchmark.py --help
 ```
 
-数据操作详见 [数据指南](docs/data-preparation.md)，目录职责见 [项目目录](docs/project-layout.md)。正式全量启动/恢复按 [discovery v5](docs/owod-discovery-v5.md) 核对；实验性渐进监督 v6 见 [调试记录](docs/owod-discovery-v6-debug.md)，双 3090 的 v7 损失对照见 [v7 调试记录](docs/owod-discovery-v7-debug.md)，已知／未知评分约束、发现梯度对照及 8 轮暂停入口见 [v8 调试记录](docs/owod-discovery-v8-debug.md)，不要从聊天旧命令直接启动。
+数据操作详见 [数据指南](docs/data-preparation.md)，目录职责见 [项目目录](docs/project-layout.md)。正式全量启动/恢复按 [discovery v5](docs/notes/owod-discovery-v5.md) 核对；实验性渐进监督 v6 见 [调试记录](docs/notes/owod-discovery-v6-debug.md)，双 3090 的 v7 损失对照见 [v7 调试记录](docs/notes/owod-discovery-v7-debug.md)，已知／未知评分约束、发现梯度对照及 8 轮暂停入口见 [v8 调试记录](docs/notes/owod-discovery-v8-debug.md)，不要从聊天旧命令直接启动。
 
 - `baselines/` 外部源码已移除；`tools/analysis/` 只读历史日志、绘图和汇总，不启动旧实验。不要恢复已删除的 pilot 启动器、旧 setting 或论文导出文件。
 - Git 保留源码、运行配置、两份 schema-3 协议 manifest、必要 Markdown 和许可证；生成的阶段标注、文档、图像、压缩包、权重和日志保持忽略，不 force-add。清理时保留原始数据、权重、指标日志及无关用户改动；论文压缩包不随意解压进实验仓库。

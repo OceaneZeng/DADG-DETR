@@ -6,7 +6,7 @@ from pathlib import Path
 
 from tools.analysis.s_task1_dense_capacity import SIZES, exclusion_fingerprint
 from tools.analysis.s_task1_mixed_ranking_capacity import provenance_inputs, released_support
-from tools.owod.prepare_s_task1_diagnostic_rosters import checked
+from tools.owod.diagnostics.prepare_s_task1_diagnostic_rosters import checked
 from tools.owod.protocol import file_sha256, resolve_image_root
 from tools.owod.screening_data import write_json
 

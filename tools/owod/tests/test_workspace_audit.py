@@ -2,7 +2,7 @@ import tempfile
 import unittest
 from pathlib import Path
 
-from tools.owod.audit_server_workspace import apply_safe, audit
+from tools.owod.diagnostics.audit_server_workspace import apply_safe, audit
 
 
 class WorkspaceAuditTests(unittest.TestCase):

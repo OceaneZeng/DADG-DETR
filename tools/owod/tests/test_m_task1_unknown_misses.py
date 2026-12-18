@@ -5,7 +5,7 @@ import pytest
 import torch
 
 from models.owod_benchmark_eval import evaluate_author_benchmark
-from tools.owod.trace_m_task1_unknown_misses import CAUSES, attribute_miss, decision
+from tools.owod.diagnostics.trace_m_task1_unknown_misses import CAUSES, attribute_miss, decision
 
 
 @pytest.mark.parametrize(

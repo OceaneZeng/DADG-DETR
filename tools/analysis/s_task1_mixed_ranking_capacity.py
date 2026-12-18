@@ -6,7 +6,7 @@ from hashlib import sha256
 from pathlib import Path
 
 from tools.analysis.s_task1_dense_capacity import SIZES, box_size, capacity_inputs
-from tools.owod.prepare_s_task1_diagnostic_rosters import checked
+from tools.owod.diagnostics.prepare_s_task1_diagnostic_rosters import checked
 from tools.owod.protocol import resolve_image_root
 from tools.owod.screening_data import write_json
 

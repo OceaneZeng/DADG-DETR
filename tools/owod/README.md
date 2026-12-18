@@ -9,17 +9,11 @@ See [the active author protocol](../../docs/owod-benchmarks.md).
 
 The released lists and their pinned hashes are embedded in
 `data/owod/{m-owodb,s-owodb}/split_manifest.json`.
-Custom/pilot manifests and unverified overrides are rejected. Historical setting
-files and launchers have been deleted. Read-only historical reporting lives in
-`tools/analysis/`; model components remain in `models/`.
+Custom/pilot manifests and unverified overrides are rejected.
+Read-only historical reporting lives in `tools/analysis/` and model components
+remain in `models/`.
 
 See [the data guide](../../docs/data-preparation.md) for raw sources and commands.
-
-`run_mowodb_background_pair.sh` runs a fresh paired full-data Task 1 diagnostic
-on physical RTX 3090 GPUs 0/1: focal v8 reference, then v9 trusted-background
-novelty negatives, eight epochs each. It binds initialization/source/plan,
-rejects occupied GPUs, resumes unchanged runs and writes `comparison.json`.
-See [settings, launch and evidence limits](../../docs/mowodb-background-experiment.md).
 
 `download_data.py --benchmark both` resumes official COCO/ORE sources and DINO
 backbone weights. It records sources/hashes and safely extracts ZIPs; ORE Drive
@@ -32,7 +26,24 @@ lists, and publishes the required 21,503 VOC image/XML pairs in `data/raw/ore/`.
 Archive/member hashes and image/XML checks are recorded. This prepares the VOC
 component only; it does not fabricate COCO XML or register an incomplete M benchmark.
 
-`run_discovery_study.py` owns download → exact split preparation and image validation
+### Diagnostics and historical experiments
+
+[diagnostics/](diagnostics/) contains offline probes, replays, audits, traces
+and task-specific launchers. Run Python modules from the repository root in
+the `tree-detr` environment, for example
+`python -m tools.owod.diagnostics.probe_discovery_checkpoint --help`.
+The shared `run_instance_pilot.sh` entry point remains in `tools/owod/`.
+See the [experiment notes](../../docs/notes/README.md) for individual studies.
+For a run pinned to a commit or source digest, use its original checkout and
+plan when resuming. The directory move changes the source digest.
+
+`diagnostics/run_mowodb_background_pair.sh` runs a fresh paired full-data Task 1 diagnostic
+on physical RTX 3090 GPUs 0/1: focal v8 reference, then v9 trusted-background
+novelty negatives, eight epochs each. It binds initialization/source/plan,
+rejects occupied GPUs, resumes unchanged runs and writes `comparison.json`.
+See [settings, launch and evidence limits](../../docs/notes/mowodb-background-experiment.md).
+
+`diagnostics/run_discovery_study.py` owns download → exact split preparation and image validation
 → discovery / discovery-no-message / discovery-scratch chains → paired final-epoch AP50.
 Progress, subprocess logs and reports are stored under its output directory. Re-run
 the same command to resume; no completed chain means no AP improvement conclusion.
@@ -41,7 +52,7 @@ Its single-GPU batch setting is recorded separately from the author data protoco
 `validate_discovery.py --output output/discovery/mechanisms.json mechanisms --device cuda`
 checks controlled learning/state mechanics, not real-image AP. The `compare` subcommand
 requires all seven completed training phases and actual saved training settings.
-See [implementation, evidence and limitations](../../docs/owod-discovery-transition-design.md).
+See [implementation, evidence and limitations](../../docs/notes/owod-discovery-transition-design.md).
 
 `local_transition_check.py` is the explicitly authorized local diagnostic: identical-capacity
 graph/self-loop Task 1 comparison, followed by Task 2 transfer/scratch and separate author
@@ -59,11 +70,11 @@ paired diagnostic for the current idea. Both preserve previous outputs.
 
 `run_benchmark.py --method graph-adapter` runs persistent class adapters with
 GNN risk gates, including calibration on completed tasks. See
-[method configuration and limits](../../docs/graph-routed-adaptation.md).
+[method configuration and limits](../../docs/notes/graph-routed-adaptation.md).
 
 ### G1-4c Task 2 known-rank ablation
 
-`run_m_task2_g1_4c_rank_ablation.py` reuses the completed same-parent Task 2
+`diagnostics/run_m_task2_g1_4c_rank_ablation.py` reuses the completed same-parent Task 2
 increment and the archived four-epoch balanced-finetune command. The new input
 plan pins the same-parent `input-plan.json` and `comparison.json` as
 `same_parent_plan` and `same_parent_comparison`. `candidate_increment` supplies
@@ -81,13 +92,15 @@ shared CUDA extension. Use these commands for the `0.25` arm.
 ```bash
 run=m-task2-g1-4c-rank-025-20261209
 out="$PWD/output/dual-protocol-reactivation-20261201/$run"
+scripts="$out/source/tools/owod"
+if [[ -d "$scripts/diagnostics" ]]; then scripts="$scripts/diagnostics"; fi
 sha=$(sha256sum "$out/input-plan.json" | cut -d ' ' -f1)
 PYTHONPATH="$out/source:$PWD" CUDA_VISIBLE_DEVICES='' python -B \
-  "$out/source/tools/owod/run_m_task2_g1_4c_rank_ablation.py" \
+  "$scripts/run_m_task2_g1_4c_rank_ablation.py" \
   --plan "$out/input-plan.json" --plan-sha256 "$sha" --output "$out" --preflight \
   >"$out/preflight.log" 2>&1
 printf '%s\n' "$?" >"$out/preflight-exit-code"
-bash "$out/source/tools/owod/run_g1_task1_pair.sh" G1-4c-rank "$GPU_UUID" rank-025
+bash "$scripts/run_g1_task1_pair.sh" G1-4c-rank "$GPU_UUID" rank-025
 tail -F "$out/console.log"
 ```
 

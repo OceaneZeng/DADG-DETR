@@ -6,7 +6,7 @@ from pathlib import Path
 
 from filelock import FileLock
 
-from tools.owod.prepare_s_task1_diagnostic_rosters import checked
+from tools.owod.diagnostics.prepare_s_task1_diagnostic_rosters import checked
 from tools.owod.screening_data import write_json
 
 

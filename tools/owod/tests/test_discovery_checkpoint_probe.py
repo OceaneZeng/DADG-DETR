@@ -7,7 +7,7 @@ import pytest
 import torch
 from torch import nn
 
-from tools.owod.probe_discovery_checkpoint import (capture_routes, checked_inputs, memory_report,
+from tools.owod.diagnostics.probe_discovery_checkpoint import (capture_routes, checked_inputs, memory_report,
     routing_rows, select_training_indices, summarize_routes)
 from tools.owod.tests.test_discovery_v7 import configured, inputs
 
@@ -116,7 +116,7 @@ def test_probe_rejects_unverified_stage_classes_and_evaluation_changes(inputs):
 
 
 def test_cli_refuses_non_json_and_existing_outputs_before_loading(tmp_path):
-    from tools.owod.probe_discovery_checkpoint import main
+    from tools.owod.diagnostics.probe_discovery_checkpoint import main
     common = ['--checkpoint', 'missing.pth', '--manifest', 'missing.json', '--output']
     with pytest.raises(SystemExit):
         main(common + [str(tmp_path / 'report.pth')])
@@ -137,7 +137,7 @@ def test_cli_real_cuda_checkpoint_ema_and_consumed_routes_are_read_only(inputs, 
     from models.graph_local.discovery import build, make_ema
     from models.graph_local.routed_adapter import append_stage
     from tools.owod import gnn_calibration, run_benchmark
-    from tools.owod.probe_discovery_checkpoint import main
+    from tools.owod.diagnostics.probe_discovery_checkpoint import main
     from tools.owod.protocol import build_official_manifest, file_sha256
 
     root = inputs.manifest.parent

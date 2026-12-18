@@ -8,7 +8,7 @@ from unittest.mock import patch
 
 import numpy as np
 
-from tools.owod import plot_feature_distribution as plotting
+from tools.owod.diagnostics import plot_feature_distribution as plotting
 
 
 def record(class_id, gt_index, prediction=None, confidence=0.9, query_id=0):

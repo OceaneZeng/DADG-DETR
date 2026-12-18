@@ -5,9 +5,9 @@ from collections import Counter, defaultdict
 from hashlib import sha256
 from pathlib import Path
 
-from tools.owod.prepare_m_task2_score_holdout import alias, ordinary, protected_files
-from tools.owod.prepare_m_task2_diagnostic_rosters import parent_sources
-from tools.owod.prepare_s_task1_diagnostic_rosters import checked
+from tools.owod.diagnostics.prepare_m_task2_score_holdout import alias, ordinary, protected_files
+from tools.owod.diagnostics.prepare_m_task2_diagnostic_rosters import parent_sources
+from tools.owod.diagnostics.prepare_s_task1_diagnostic_rosters import checked
 from tools.owod.protocol import file_sha256, resolve_image_root
 from tools.owod.screening_data import write_json
 

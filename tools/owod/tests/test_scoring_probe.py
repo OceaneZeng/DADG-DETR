@@ -5,7 +5,7 @@ from types import SimpleNamespace
 import pytest
 import torch
 
-from tools.owod.scoring_probe import TrainingScoreAudit
+from tools.owod.diagnostics.scoring_probe import TrainingScoreAudit
 
 
 def example():

@@ -9,6 +9,8 @@
 | `models/` | Detector、GNN、LoRA、蒸馏和其他研究组件 |
 | `tools/owod/manage_data.py` | 推荐数据入口：plan/check/prepare/verify |
 | `tools/owod/run_benchmark.py` | 标准四任务、七训练阶段启动器 |
+| `tools/owod/run_screening.py`、`tools/owod/local_transition_check.py` | 小数据筛选和短程机制验证，见[实验路线](experiment-roadmap.md) |
+| `tools/owod/diagnostics/` | 离线探针、回放、审计、单任务对照及旧版启动器，见[调用说明](../tools/owod/README.md) |
 | `tools/owod/tests/` | 当前协议、数据管理、模型组件和历史报告测试 |
 | `tools/analysis/` | 已有结果的读取、绘图与汇总，不启动实验 |
 | `tools/windows/build_extension.ps1`、`tools/setup_linux.sh` | 平台环境与 CUDA 扩展构建 |
@@ -19,6 +21,7 @@
 | `output/` | 新生成的图表和导出产物，Git 忽略 |
 | `tmp/` | 临时工作文件，Git 忽略，不作为正式协议来源 |
 | `docs/` | 当前数据、协议和项目说明 |
+| `docs/notes/` | [方法设计、阶段分析和历史运行记录](notes/README.md) |
 | `util/` | 共享运行时工具 |
 
 正式数据目录：

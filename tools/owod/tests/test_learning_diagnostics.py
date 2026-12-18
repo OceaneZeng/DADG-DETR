@@ -4,7 +4,7 @@ import pytest
 import torch
 from torch import nn
 
-from tools.owod.diagnose_learning import (checked_checkpoint, evaluate_views, parameter_snapshot,
+from tools.owod.diagnostics.diagnose_learning import (checked_checkpoint, evaluate_views, parameter_snapshot,
                                          parameter_report, score_variants)
 from tools.owod.tests.test_screening import source
 
@@ -50,7 +50,7 @@ def test_gradient_monitor_distinguishes_old_and_new_rows():
 
 
 def test_task2_scores_share_forward_and_report_both_class_groups():
-    from tools.owod.diagnose_learning import task2_score_variants, score_summary
+    from tools.owod.diagnostics.diagnose_learning import task2_score_variants, score_summary
     class Model(nn.Module):
         calls = 0
         def forward(self, samples):
@@ -105,7 +105,7 @@ def test_diagnostic_rejects_full_or_unfinished_checkpoints(tmp_path):
 def test_paired_fit_exports_metrics_not_weights(tmp_path, monkeypatch, mode):
     import copy
     import json
-    from tools.owod import diagnose_learning as diag
+    from tools.owod.diagnostics import diagnose_learning as diag
     from util.misc import nested_tensor_from_tensor_list
     class Model(nn.Module):
         def __init__(self):
@@ -135,8 +135,8 @@ def test_paired_fit_exports_metrics_not_weights(tmp_path, monkeypatch, mode):
     batch = (nested_tensor_from_tensor_list([torch.zeros(3, 4, 4)]), [{'labels': torch.tensor([2])}])
     monkeypatch.setattr(diag, 'make_loader', lambda *a, **k: (dataset, [batch]))
     monkeypatch.setattr(diag, 'evaluate_views', lambda model, *a, **k: {'weight': float(model.class_embed.weight.sum())})
-    monkeypatch.setattr('tools.owod.capacity_probe.open_detection_parameters', lambda model: None)
-    monkeypatch.setattr('tools.owod.capacity_probe.probe_training', lambda *a: {'gt_count': 1})
+    monkeypatch.setattr('tools.owod.diagnostics.capacity_probe.open_detection_parameters', lambda model: None)
+    monkeypatch.setattr('tools.owod.diagnostics.capacity_probe.probe_training', lambda *a: {'gt_count': 1})
     screen = tmp_path / 'screen.json'
     screen.write_text(json.dumps({'heldout_source_ids': ['one']}))
     saved = SimpleNamespace(owod_previous_class_ids=[1], owod_current_class_ids=[2], owod_known_class_ids=[1, 2],

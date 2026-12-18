@@ -10,7 +10,7 @@ from pycocotools.coco import COCO
 import torch
 
 from models.owod_benchmark_eval import evaluate_author_benchmark, overlaps, voc_prediction_box
-from tools.owod.prepare_s_task1_diagnostic_rosters import checked
+from tools.owod.diagnostics.prepare_s_task1_diagnostic_rosters import checked
 from tools.owod.protocol import file_sha256
 from tools.owod.screening_data import write_json
 

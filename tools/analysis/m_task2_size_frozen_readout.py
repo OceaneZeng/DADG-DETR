@@ -14,14 +14,14 @@ from models.graph_local.instance_proposals import nearby_anchor_ids
 from models.ops.functions.ms_deform_attn_func import MSDA
 from models.owod_benchmark_eval import overlaps
 from tools.analysis.m_task2_size_capacity import SIZES, box_size
-from tools.owod.diagnose_learning import make_loader
+from tools.owod.diagnostics.diagnose_learning import make_loader
 from tools.owod.gnn_calibration import load_detector
-from tools.owod.prepare_m_task2_score_holdout import ordinary
-from tools.owod.prepare_s_task1_diagnostic_rosters import checked
-from tools.owod.probe_formal_top50_coverage import voc_boxes
+from tools.owod.diagnostics.prepare_m_task2_score_holdout import ordinary
+from tools.owod.diagnostics.prepare_s_task1_diagnostic_rosters import checked
+from tools.owod.diagnostics.probe_formal_top50_coverage import voc_boxes
 from tools.owod.protocol import file_sha256, resolve_image_root
 from tools.owod.screening_data import write_json
-from tools.owod.trace_s_task1_proxy_geometry import STAGES, dense_target_trace, layer_boxes
+from tools.owod.diagnostics.trace_s_task1_proxy_geometry import STAGES, dense_target_trace, layer_boxes
 from util.box_ops import box_cxcywh_to_xyxy, box_iou, box_xyxy_to_cxcywh
 
 

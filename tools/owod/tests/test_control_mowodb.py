@@ -12,7 +12,8 @@ import pytest
 import torch
 from torch import nn
 
-from tools.owod import diagnose_control_inputs as diagnostic, run_benchmark
+from tools.owod import run_benchmark
+from tools.owod.diagnostics import diagnose_control_inputs as diagnostic
 from tools.owod.strict_setting import validate_checkpoint
 from tools.owod.tests.test_discovery_v7 import configured, inputs
 from util.training_runtime import training_epoch_limit
@@ -175,9 +176,9 @@ def test_launcher_pins_control_budget_preserves_results_and_logs_failures(tmp_pa
     bash = 'C:/Program Files/Git/bin/bash.exe' if os.name == 'nt' else shutil.which('bash')
     if not bash or not Path(bash).is_file():
         pytest.skip('Bash unavailable')
-    script = tmp_path / 'tools/owod/run_control_mowodb_3090.sh'
+    script = tmp_path / 'tools/owod/diagnostics/run_control_mowodb_3090.sh'
     script.parent.mkdir(parents=True)
-    shutil.copyfile(Path(__file__).resolve().parents[1] / script.name, script)
+    shutil.copyfile(Path(__file__).resolve().parents[3] / script.relative_to(tmp_path), script)
     trace = tmp_path / 'calls.txt'
     startup = tmp_path / 'test-env.sh'
     startup.write_text('''python() {

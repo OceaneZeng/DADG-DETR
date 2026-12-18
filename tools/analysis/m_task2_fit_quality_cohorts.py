@@ -6,8 +6,8 @@ from hashlib import sha256
 from pathlib import Path
 
 from tools.analysis.m_task2_size_capacity import box_size
-from tools.owod.prepare_m_task2_score_holdout import alias, ordinary, protected_files, signature
-from tools.owod.prepare_s_task1_diagnostic_rosters import checked
+from tools.owod.diagnostics.prepare_m_task2_score_holdout import alias, ordinary, protected_files, signature
+from tools.owod.diagnostics.prepare_s_task1_diagnostic_rosters import checked
 from tools.owod.protocol import file_sha256, resolve_image_root
 from tools.owod.screening_data import write_json
 

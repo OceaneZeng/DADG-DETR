@@ -102,9 +102,9 @@ def test_launcher_binds_variant_keeps_results_and_stops_on_bad_data(tmp_path, va
     bash = 'C:/Program Files/Git/bin/bash.exe' if os.name == 'nt' else shutil.which('bash')
     if not bash or not Path(bash).is_file():
         pytest.skip('Bash unavailable')
-    script = tmp_path / 'tools/owod/run_discovery_mowodb_3090_v8.sh'
+    script = tmp_path / 'tools/owod/diagnostics/run_discovery_mowodb_3090_v8.sh'
     script.parent.mkdir(parents=True)
-    shutil.copyfile(Path(__file__).resolve().parents[1] / script.name, script)
+    shutil.copyfile(Path(__file__).resolve().parents[3] / script.relative_to(tmp_path), script)
     trace = tmp_path / 'calls.txt'
     startup = tmp_path / 'test-env.sh'
     startup.write_text('''python() {

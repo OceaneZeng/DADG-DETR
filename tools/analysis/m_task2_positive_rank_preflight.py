@@ -10,8 +10,8 @@ from filelock import FileLock
 from tools.analysis.m_task2_size_capacity import box_size, role_inputs
 from tools.owod.manage_data import required_stems
 from tools.owod.prepare_benchmarks import subset
-from tools.owod.prepare_m_task2_score_holdout import alias, candidate_annotations, ordinary, protected_files
-from tools.owod.prepare_s_task1_diagnostic_rosters import checked
+from tools.owod.diagnostics.prepare_m_task2_score_holdout import alias, candidate_annotations, ordinary, protected_files
+from tools.owod.diagnostics.prepare_s_task1_diagnostic_rosters import checked
 from tools.owod.protocol import file_sha256
 from tools.owod.screening_data import write_json
 

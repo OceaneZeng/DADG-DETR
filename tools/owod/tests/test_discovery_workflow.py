@@ -7,7 +7,8 @@ import zipfile
 import pytest
 import torch
 
-from tools.owod import download_data, run_discovery_study, validate_discovery
+from tools.owod import download_data, validate_discovery
+from tools.owod.diagnostics import run_discovery_study
 
 
 class Response(io.BytesIO):

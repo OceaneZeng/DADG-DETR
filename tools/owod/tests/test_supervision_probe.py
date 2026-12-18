@@ -1,6 +1,6 @@
 import pytest
 import torch
-from tools.owod.supervision_probe import probe_batch, summarize
+from tools.owod.diagnostics.supervision_probe import probe_batch, summarize
 
 
 def fixture():

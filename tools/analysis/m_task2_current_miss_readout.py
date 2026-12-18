@@ -4,7 +4,7 @@ from argparse import ArgumentParser
 from collections import Counter
 from pathlib import Path
 
-from tools.owod.prepare_s_task1_diagnostic_rosters import checked
+from tools.owod.diagnostics.prepare_s_task1_diagnostic_rosters import checked
 from tools.owod.screening_data import write_json
 
 

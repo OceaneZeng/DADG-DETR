@@ -7,8 +7,8 @@ from pathlib import Path
 
 from filelock import FileLock
 
-from tools.owod.prepare_m_task2_score_holdout import alias, ordinary
-from tools.owod.prepare_s_task1_diagnostic_rosters import checked
+from tools.owod.diagnostics.prepare_m_task2_score_holdout import alias, ordinary
+from tools.owod.diagnostics.prepare_s_task1_diagnostic_rosters import checked
 from tools.owod.protocol import file_sha256, read_json, resolve_image_root, stage_files
 from tools.owod.screening_data import subset, write_json
 

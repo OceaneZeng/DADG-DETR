@@ -1,7 +1,7 @@
 import pytest
 import torch
 
-from tools.owod.diagnose_discovery_task1 import score_competition, summarize_competition
+from tools.owod.diagnostics.diagnose_discovery_task1 import score_competition, summarize_competition
 
 
 def example():

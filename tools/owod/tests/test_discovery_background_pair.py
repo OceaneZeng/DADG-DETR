@@ -11,7 +11,7 @@ import pytest
 import torch
 
 from tools.owod import run_benchmark
-from tools.owod import run_mowodb_background_pair as pair
+from tools.owod.diagnostics import run_mowodb_background_pair as pair
 from tools.owod.paired_initialization import (audit_initialization, recover_final_evaluation,
                                              runtime_sha256, state_sha256)
 from tools.owod.strict_setting import configure_run, validate_checkpoint
@@ -281,7 +281,7 @@ def test_bash_launcher_stops_before_training_on_failed_preflight(tmp_path, mode)
     if not bash:
         pytest.skip('Bash unavailable')
     root = tmp_path / 'repo'
-    script = root / 'tools/owod/run_mowodb_background_pair.sh'
+    script = root / 'tools/owod/diagnostics/run_mowodb_background_pair.sh'
     script.parent.mkdir(parents=True)
     shutil.copyfile(pair.ROOT / script.relative_to(root), script)
     startup = tmp_path / 'startup.sh'
@@ -308,7 +308,7 @@ git() { printf 'fixture-git\n'; return 0; }
     expected = 7 if mode == 'data-failure' else 8 if mode == 'busy' else 1 if mode == 'locked' else 0
     assert result.returncode == expected, result.stdout + result.stderr
     calls = trace.read_text().splitlines() if trace.exists() else []
-    training = [line for line in calls if line.startswith('-u tools/owod/run_mowodb_background_pair.py')]
+    training = [line for line in calls if line.startswith('-u tools/owod/diagnostics/run_mowodb_background_pair.py')]
     assert bool(training) == (mode == 'normal')
     if mode == 'check':
         assert not any('--gpu-check' in line for line in calls)
