@@ -1,13 +1,30 @@
 #!/usr/bin/env bash
-# From the shared server checkout, run the pinned G1-5 candidate in zhy.
+# Run a pinned G1-5 or G1-6-11 recipe with the selected schedule in zhy.
 set -euo pipefail
 
 protocol=${1:?Supply m-owodb or s-owodb}
 gpu_a=${2:?Supply the first idle RTX 3090 UUID}
 gpu_b=${3:?Supply the second idle RTX 3090 UUID}
-resume=${4:-}
+shift 3
+schedule=50plus20
+recipe=g1-5
+resume=
+for option in "$@"; do
+    case "$option" in
+        --g1-6-11) recipe=g1-6-11 ;;
+        --compressed-10plus3|--ablation-50plus3)
+            [[ "$schedule" == 50plus20 ]] || exit 2
+            if [[ "$option" == --compressed-10plus3 ]]; then
+                schedule=10plus3
+            else
+                schedule=50plus3-ablation
+            fi ;;
+        --resume) resume=--resume ;;
+        *) exit 2 ;;
+    esac
+done
+if [[ "$recipe" == g1-6-11 && "$schedule" == 50plus3-ablation ]]; then exit 2; fi
 case "$protocol" in m-owodb|s-owodb) ;; *) exit 2 ;; esac
-case "$resume" in ''|--resume) ;; *) exit 2 ;; esac
 test "$gpu_a" != "$gpu_b"
 for gpu in "$gpu_a" "$gpu_b"; do
     case "$gpu" in
@@ -18,17 +35,18 @@ done
 
 repo=$PWD
 source=$(cd "$(dirname "${BASH_SOURCE[0]}")/../.." && pwd)
-commit=$(git rev-parse refs/owod/formal/g1-5-20261210)
+commit=$(git rev-parse --verify "refs/owod/formal/$recipe-50plus20^{commit}")
 test "$(git -C "$source" rev-parse HEAD)" = "$commit"
 test -z "$(git -C "$source" status --porcelain)"
 queue="$repo/output/dual-protocol-reactivation-20261201"
-run="g1-5-${protocol%%-*}-20261210"
+suffix="$schedule-${commit:0:12}"
+run="$recipe-${protocol%%-*}-$suffix"
 out="$queue/$run"
 plan="$out/$protocol/seed_42/benchmark_plan.json"
 if [[ "$protocol" == s-owodb ]]; then
-    test -s "$queue/g1-5-m-20261210/m-owodb/seed_42/benchmark_complete.json"
+    test -s "$queue/$recipe-m-$suffix/m-owodb/seed_42/benchmark_complete.json"
 fi
-test ! -e "$out/$protocol/seed_42/g1_5_stopped.json"
+test ! -e "$out/$protocol/seed_42/${recipe//-/_}_stopped.json"
 test ! -e "$out/$protocol/seed_42/benchmark_complete.json"
 if [[ "$resume" == --resume ]]; then test -s "$plan"; else test ! -e "$plan"; fi
 mkdir -p "$out"
@@ -39,7 +57,7 @@ if tmux list-windows -t '=zhy' -F '#{window_name}' | grep -Fxq "$run"; then exit
 
 job=$(cat <<'BASH'
 set -euo pipefail
-repo=$1 source=$2 queue=$3 out=$4 protocol=$5 gpu_a=$6 gpu_b=$7 commit=$8 resume=$9
+repo=$1 source=$2 queue=$3 out=$4 protocol=$5 gpu_a=$6 gpu_b=$7 commit=$8 resume=$9 schedule=${10} recipe=${11}
 cd "$repo"
 exec >>"$out/console.log" 2>&1
 exec 8>"$out/heartbeat.lock"
@@ -79,14 +97,16 @@ export CUDA_VISIBLE_DEVICES="$gpu_a,$gpu_b" CUDA_DEVICE_ORDER=PCI_BUS_ID
 export PYTHONPATH="$source/models/ops:$source:$repo" OMP_NUM_THREADS=2 MKL_NUM_THREADS=2 PYTHONUNBUFFERED=1
 python=/home/top/disks/new-hdd/conda_envs/tree-detr/bin/python
 "$python" -B -m torch.distributed.run --standalone --nproc_per_node 2 "$source/tools/owod/server_cuda_check.py" --instances --decoder-bbox
-command=("$python" -B "$source/tools/owod/run_benchmark.py" --g1-5 --method discovery --instance-mode matched
+command=("$python" -B "$source/tools/owod/run_benchmark.py" "--$recipe" --method discovery --instance-mode matched
     --discovery-scoring focal --recipe ow-detr-paper --manifest "$repo/data/owod/$protocol/split_manifest.json"
     --backbone-weights "$repo/pretrained/dino_resnet50.pth" --output-dir "$out" --gpus "$gpu_a,$gpu_b"
     --nproc-per-node 2 --batch-size 1 --num-workers 4 --seed 42 --activation-checkpointing)
+if [[ "$schedule" == 10plus3 ]]; then command+=(--compressed-10plus3); fi
+if [[ "$schedule" == 50plus3-ablation ]]; then command+=(--ablation-50plus3); fi
 if [[ "$resume" == --resume ]]; then command+=("$resume"); fi
 "${command[@]}"
 BASH
 )
 
 tmux new-window -d -P -F '#{pane_id} #{pane_pid}' -t '=zhy' -n "$run" /bin/bash -lc "$job" _ \
-    "$repo" "$source" "$queue" "$out" "$protocol" "$gpu_a" "$gpu_b" "$commit" "$resume"
+    "$repo" "$source" "$queue" "$out" "$protocol" "$gpu_a" "$gpu_b" "$commit" "$resume" "$schedule" "$recipe"

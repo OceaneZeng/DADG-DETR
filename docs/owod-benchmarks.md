@@ -130,8 +130,22 @@ manifest，记录原始数据与输出 SHA-256。数据管理入口要求完整�
 
 `run_benchmark.py` 按 `Task1 increment → Task2 increment → Task2 finetune
 → Task3 increment → Task3 finetune → Task4 increment → Task4 finetune` 执行。
-当前运行的是本项目 Deformable DETR control，不会命名为 ORE/OW-DETR 的真实复现。
-`--recipe` 必须显式选择，避免把优化器选择隐含成 benchmark 定义。
+两套协议采用相同的训练轮数约定。下表以单套协议的完整七阶段为单位，不计 GNN 校准。
+
+| 用途 | 训练入口选项 | 每任务增量 | Task 2–4 各自均衡微调 | 合计 |
+| --- | --- | ---: | ---: | ---: |
+| G1-6-11 日常压缩全量 | `--g1-6-11 --compressed-10plus3` | 10 | 3 | 49 |
+| G1-6-11 论文正式全量 | `--g1-6-11` | 50 | 20 | 260 |
+| G1-5 原配方正式全量 | `--g1-5` | 50 | 20 | 260 |
+| G1-5 压缩全量，沿用正式链门槛 | `--g1-5 --compressed-10plus3` | 10 | 3 | 49 |
+| 旧版 G1-6-11 或本地 control 全量，不按分数停止 | `--full-10plus3`，不带 `--training-panels` | 10 | 3 | 49 |
+| 微调时长消融 | `--g1-5 --ablation-50plus3` | 50 | 3 | 209 |
+
+以上全量计划都显式选择 `--recipe ow-detr-paper`。G1-6-11 的两种日程使用相同的 Task 1 训练方法，Task 2–4 继承检测器并沿用 G1-5 后续设置。主学习率增量为 `5e-5`、微调为 `1.5e-5`。10+3 主方法和 `--full-10plus3 --method control` 均跑完四个任务，分别在 M、S 上比较累计第 10、23、36、49 轮的固定端点，分数只记录。50+20 仍在 Task 1 增量末轮、Task 2 微调末轮按原协议门槛决定是否停止。若提前停止，只报告已验收端点。压缩和消融结果单独报告。带 `--training-panels` 的训练源留出面板验证只作内部比较，不计入 L3 全量评测。
+
+各链独立建目录，禁止跨日程加载 checkpoint。已有作业沿用原 commit 与计划，详见[实验研发 Roadmap](experiment-roadmap.md)和[启动说明](../tools/owod/README.md)。
+
+下面的命令仅预览基础 Deformable DETR control 的原始配方。该对照属于项目本地实现。
 
 ```bash
 python tools/owod/run_benchmark.py \

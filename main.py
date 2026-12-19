@@ -35,7 +35,7 @@ from util.experiment_log import (archive_log_file, experiment_log_path,
                                  prepare_log_file, start_file_logging,
                                  stop_file_logging)
 from models.owod_detector import detector_profile_dict
-from tools.owod.strict_setting import configure_run, valid_10plus3_layout, validate_checkpoint
+from tools.owod.strict_setting import configure_run, project_schedule, valid_10plus3_layout, validate_checkpoint
 
 
 def load_local_checkpoint(path):
@@ -146,7 +146,13 @@ def get_args_parser():
                         help='Stage index in --owod-manifest, recorded in run metadata')
     parser.add_argument('--owod-phase', choices=('increment', 'finetune'), default='increment')
     parser.add_argument('--owod-recipe', choices=('ore-paper', 'ow-detr-paper'), default=None)
-    parser.add_argument('--g1-5', action='store_true', help='Use the locked G1-5 formal candidate')
+    parser.add_argument('--g1-5', action='store_true', help='Use G1-5 (default schedule: formal 50+20)')
+    parser.add_argument('--g1-6-11', action='store_true', default=argparse.SUPPRESS,
+                        help='Use G1-6-11 Task 1 and inherited G1-5 later phases (default: formal 50+20)')
+    parser.add_argument('--compressed-10plus3', action='store_true', default=argparse.SUPPRESS,
+                        help='Use 10+3. G1-6-11 records all four tasks. G1-5 keeps Task 1 and 2 score gates.')
+    parser.add_argument('--ablation-50plus3', action='store_true', default=argparse.SUPPRESS,
+                        help='With --g1-5 only: use the 50+3 finetuning ablation')
     parser.add_argument('--panel-task2-drop8', action='store_true',
                         help='M training panels only: compare Task 2 with an increment LR drop after epoch 8.')
     parser.add_argument('--full-10plus3', action='store_true',
@@ -394,10 +400,11 @@ def main(args, *, bbox_observer=None, bbox_observer_factory=None):
     if args.paper_baseline == 'cat' and not Path(args.cat_proposals).is_file():
         raise ValueError('CAT requires an existing --cat-proposals file')
     utils.init_distributed_mode(args)
-    if getattr(args, 'full_10plus3', False):
+    registered_schedule = project_schedule(args) is not None
+    if registered_schedule:
         args.world_size = utils.get_world_size()
         if not valid_10plus3_layout(getattr(args, 'training_panels', None), args.world_size, args.batch_size):
-            raise ValueError('Unexpected world size or batch size for the 10+3 plan')
+            raise ValueError('Unexpected world size or batch size for the registered OWOD plan')
     args.training_runtime = {
         'version': 3, 'worker_start_method': 'spawn' if args.num_workers > 0 else 'none',
         'persistent_workers': False, 'checkpoint_save': 'atomic-replace',
@@ -882,7 +889,7 @@ def main(args, *, bbox_observer=None, bbox_observer_factory=None):
             args.start_epoch = checkpoint['epoch'] + 1
         # check the resumed model
         if (not args.eval and not getattr(args, 'skip_eval', False)
-                and (not getattr(args, 'full_10plus3', False) or args.start_epoch == args.epochs)):
+                and (not registered_schedule or args.start_epoch == args.epochs)):
             test_stats, coco_evaluator = evaluate(
                 model, criterion, postprocessors, data_loader_val, base_ds, device, args.output_dir,
                 owod_known_class_ids=args.owod_known_class_ids,
@@ -917,7 +924,7 @@ def main(args, *, bbox_observer=None, bbox_observer_factory=None):
     if args.output_dir and utils.is_main_process():
         structured_log = experiment_log_path(output_dir, "metrics.jsonl")
         prepare_log_file(structured_log, append=bool(args.resume))
-        if (args.initialization_audit or args.screen_author_eval or getattr(args, 'full_10plus3', False)) and resumed_test_stats is not None:
+        if (args.initialization_audit or args.screen_author_eval or registered_schedule) and resumed_test_stats is not None:
             from tools.owod.paired_initialization import recover_final_evaluation
             recover_final_evaluation(structured_log, args, resumed_test_stats, n_parameters,
                                      checkpoint.get('pseudo_training_stats', {}))

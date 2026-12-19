@@ -1,11 +1,13 @@
 # Tree-DETR
 
 当前 OWOD 实验只采用两套作者协议：**M-OWODB（ORE，CVPR 2021）**和
-**S-OWODB（OW-DETR，CVPR 2022 附录 A.2）**。更新于 2026-10-08。
+**S-OWODB（OW-DETR，CVPR 2022 附录 A.2）**。
 
 [协议来源与评估定义](docs/owod-benchmarks.md) ·
 [数据准备操作指南](docs/data-preparation.md) · [项目目录](docs/project-layout.md) ·
 [实验路线](docs/experiment-roadmap.md) · [方法与实验记录](docs/notes/README.md)。
+
+M、S 两套协议分别执行四任务七阶段。G1-6-11 日常实验用 **10+3**（`--g1-6-11 --compressed-10plus3`），主方法和同预算 Deformable DETR 对照各跑满 49 轮，逐任务比较，不按分数提前停止。论文正式实验用 **50+20**（`--g1-6-11`，最多 260 轮），独立初始化，保留 Task 1 和 Task 2 的严格停止条件。入口、面板验证和续训规则见 [OWOD 训练入口](tools/owod/README.md#four-task-training-schedules)。
 
 - M 的新增类别数为 20/20/20/20；S 为 19/21/20/20。
 - 固定作者类别顺序和 ImageSets；禁止自定义或随机重划分。

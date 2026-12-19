@@ -893,7 +893,8 @@ def build_discovery_postprocessor(args):
         min_same_class_iou = .70 if getattr(args, 'task2_refill_same_class_overlap', False) else None
         return UnknownRefillScore(protected_ids=args.owod_current_class_ids,
                                   min_same_class_iou=min_same_class_iou, **options)
-    refill = getattr(args, 'g1_5', False) or getattr(args, 'full_10plus3', False)
+    refill = (getattr(args, 'g1_5', False) or getattr(args, 'g1_6_11', False)
+              or getattr(args, 'full_10plus3', False))
     return DiscoveryPostProcess(representative_refill=refill, **options)
 
 

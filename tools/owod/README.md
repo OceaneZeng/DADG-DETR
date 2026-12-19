@@ -127,7 +127,8 @@ union of panel identities and byte aliases from each derived training set,
 including balanced finetuning and GNN calibration. Remove existing conflicts
 without substitutions. Record all removals in the seal.
 
-Pass `--training-panels SEAL_PATH SHA256` with the 10+3 budget below. M discovery
+Pass `--training-panels SEAL_PATH SHA256` with `--full-10plus3`. Report
+training-source panels separately from L3 full-data runs. M discovery
 also requires `--panel-parent CHECKPOINT` for the pinned G1-6-11 epoch 10 model.
 This starts with calibration of stage 0 and trains six phases totaling 39
 epochs. The archived Task 1 measurements are reused. S discovery and both
@@ -150,7 +151,70 @@ Use `--dry-run` to inspect the planned commands before any GPU launch.
 Known AP50 and proxy recall use separate image sets. Interpret WI using the
 recorded prefix and achieved recall. Task 4 has no unknown evaluation.
 
-### Full-data G1-6-11 and matching control
+### Four-task training schedules
+
+Each protocol starts independently. Task 1 has one increment. Tasks 2–4
+each have an increment followed by balanced finetuning on the released lists.
+The totals below count detector training epochs across seven phases.
+
+| Purpose | Options for `run_benchmark.py` | Increment | Finetune | Total per protocol |
+| --- | --- | ---: | ---: | ---: |
+| G1-6-11 development, all four tasks | `--g1-6-11 --compressed-10plus3` | 10 | 3 | 49 |
+| Matched Deformable DETR control, all four tasks | `--full-10plus3 --method control` | 10 | 3 | 49 |
+| G1-6-11 paper schedule with gates | `--g1-6-11` | 50 | 20 | 260 |
+| Formal G1-5 | `--g1-5` | 50 | 20 | 260 |
+| Compressed G1-5 with milestone gates | `--g1-5 --compressed-10plus3` | 10 | 3 | 49 |
+| Legacy G1-6-11 without score stops | `--full-10plus3 --method discovery` | 10 | 3 | 49 |
+| G1-5 finetuning ablation | `--g1-5 --ablation-50plus3` | 50 | 3 | 209 |
+
+Keep the original checkout, plan, output directory and checkpoints for
+existing jobs. In particular, the December 10 G1-5 plan used 50+3. Its
+checkpoints predate the schedule tag. Resume it only with its original code.
+New runs require separate directories and their own checkpoint chains.
+Only the completed 50+20 chain qualifies for formal reporting.
+
+### G1-6-11 development and paper schedules
+
+Use `--g1-6-11 --method discovery --instance-mode matched --discovery-scoring focal`
+with `--recipe ow-detr-paper`, the author manifest, DINO R50, seed 42, two
+ranks of batch 1 and activation checkpointing. Add `--compressed-10plus3`
+for development. Both schedules derive proposal size weights from released
+Task 1 boxes and retain level alignment and within-class ranking. Subsequent
+tasks inherit the detector and use the G1-5 calibration, adapters and
+distillation settings. Start the paper run independently from DINO.
+
+On 10+3 the launcher records each phase in `endpoint.json` and continues
+through Task 4 regardless of scores. Missing checkpoints, incomplete
+phases or invalid metrics still block progress. Compare with
+`--full-10plus3 --method control` on the same protocol, data, seed,
+optimizer schedule and batch layout. Omit `--training-panels` for both.
+Use cumulative epochs 10, 23, 36 and 49 for task comparisons. Keep the
+other three increment endpoints for diagnosing finetuning effects.
+
+On 50+20 the Task 1 increment and Task 2 finetune endpoints must strictly
+exceed the original protocol-specific thresholds at epochs 50 and 120.
+A failed gate writes `g1_6_11_stopped.json` and terminates the chain.
+Only a complete 50+20 chain can supply paper results.
+
+For the server wrapper, use a clean checkout pinned at
+`refs/owod/formal/g1-6-11-50plus20` for both budgets. Run from the Linux
+repository root in the `tree-detr` environment, with the existing `zhy`
+session and two verified idle RTX 3090 UUIDs in `GPU_A` and `GPU_B`.
+After launch authorization the M development command and log path are
+
+```bash
+commit=$(git rev-parse --verify 'refs/owod/formal/g1-6-11-50plus20^{commit}')
+bash tools/owod/run_g1_5_formal.sh m-owodb "$GPU_A" "$GPU_B" --g1-6-11 --compressed-10plus3
+out="output/dual-protocol-reactivation-20261201/g1-6-11-m-10plus3-${commit:0:12}"
+tail -f "$out/console.log"
+```
+
+For the paper schedule, omit `--compressed-10plus3` and use `50plus20` in
+the output path. S requires M completion at the same commit and schedule.
+Switch to `s-owodb` and `g1-6-11-s-` for S. Keep the recipe and schedule
+unchanged on resume.
+
+### Matching control and legacy discovery entry point
 
 Use `run_benchmark.py --full-10plus3` with the author manifest, DINO R50,
 `--recipe ow-detr-paper --seed 42 --nproc-per-node 2 --batch-size 1
@@ -170,7 +234,7 @@ Each phase writes `endpoint.json`. Report Task 1 after increment and Tasks
 do not stop the chain. Use `--resume` only with the original plan and valid
 checkpoints. The root `benchmark_complete.json` records the plan digest.
 
-### G1-5 formal chain
+### G1-5 formal chain and finetuning ablation
 
 `run_benchmark.py --g1-5` uses the selected G1-4c weaker-distillation arm.
 Task 1 uses matched instance transfer and a 0.5 duplicate-novelty IoU. Tasks
@@ -179,15 +243,45 @@ and Current classes from the increment checkpoint during balanced finetuning.
 Evaluation uses native representative refill through Task 3. Task 4 has all
 80 classes and evaluates the known outputs.
 
-The plan keeps 50 increment epochs at `5e-5` and uses the passing three-epoch
-finetune at `1.5e-5` with zero known-rank loss. Two ranks with batch 1 preserve
-the diagnostic global batch of 2. Distributed sampling and the full author
-rosters change the optimization trajectory. The launcher records the planned
-and actual configuration beside the run. It checks the first two author
-endpoints against the applicable OW-DETR, CAT and PROB floors before continuing.
+All G1-5 schedules use an increment learning rate of `5e-5` (backbone `5e-6`),
+finetuning at `1.5e-5` (backbone `5e-7`), zero known-rank loss, seed 42
+and two ranks with batch 1. The formal schedule uses 50 increment epochs
+and 20 balanced finetuning epochs. Add `--compressed-10plus3` to shorten
+these phases to 10 and 3 epochs with the same G1-5 Task 1 settings.
+Both schedules place the learning rate step and evaluation at the phase
+end. Both require every applicable metric to exceed its floor at Task 1
+increment and Task 2 finetune. The compressed run can therefore stop
+after 10 or 23 detector epochs, with `g1_5_stopped.json` recording the stop.
 
-From the Linux repository root, run the verified candidate checkout's
-`tools/owod/run_g1_5_formal.sh m-owodb "$GPU_A" "$GPU_B"` in the server
-`tree-detr` environment. Use the corresponding `s-owodb` command after M
-completes. Results and `console.log` live under
-`output/dual-protocol-reactivation-20261201/g1-5-{m,s}-20261210/`.
+The 50+3 ablation records each phase in `endpoint.json` without a
+score-based stop. Use only one G1-5 schedule modifier per run.
+`benchmark_plan.json` and the final `benchmark_complete.json` identify
+the schedule. Only 50+20 sets `paper_schedule=true`.
+
+For the server wrapper, pin the verified candidate commit containing these
+schedules at `refs/owod/formal/g1-5-50plus20` in the shared repository.
+Use a clean source checkout at that commit. From the Linux repository root
+in the `tree-detr` environment, with the existing `zhy` session and two
+verified idle RTX 3090 UUIDs in `GPU_A` and `GPU_B`, the formal M command is
+
+```bash
+commit=$(git rev-parse --verify 'refs/owod/formal/g1-5-50plus20^{commit}')
+bash tools/owod/run_g1_5_formal.sh m-owodb "$GPU_A" "$GPU_B"
+out="output/dual-protocol-reactivation-20261201/g1-5-m-50plus20-${commit:0:12}"
+tail -f "$out/console.log"
+```
+
+For the compressed G1-5 run, use the same pinned checkout with the new
+schedule option and a separate output directory.
+
+```bash
+commit=$(git rev-parse --verify 'refs/owod/formal/g1-5-50plus20^{commit}')
+bash tools/owod/run_g1_5_formal.sh m-owodb "$GPU_A" "$GPU_B" --compressed-10plus3
+out="output/dual-protocol-reactivation-20261201/g1-5-m-10plus3-${commit:0:12}"
+tail -f "$out/console.log"
+```
+
+For the ablation, append `--ablation-50plus3` to the wrapper command and use
+`50plus3-ablation` in the directory name. For S, use `s-owodb` and `g1-5-s-`
+after M completes at the same commit and schedule. Append `--resume` only
+to the original command. The historical ref and output directories stay separate.

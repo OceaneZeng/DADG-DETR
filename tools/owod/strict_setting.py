@@ -1,15 +1,60 @@
 """Shared preflight: official task phases, labels, data hashes, and checkpoint lineage."""
 from pathlib import Path
 import math
+from typing import NamedTuple
 
 from tools.owod.protocol import (file_sha256, read_json, resolve_image_root, stage_files,
                                  RETIRED_MESSAGE)
 
-G1_5_INCREMENT_EPOCHS = 50
-G1_5_FINETUNE_EPOCHS = 3
 G1_5_INCREMENT_LR = (5e-5, 5e-6)
 G1_5_FINETUNE_LR = (1.5e-5, 5e-7)
-FULL_INCREMENT_EPOCHS = 10
+
+
+class EpochSchedule(NamedTuple):
+    increment: int
+    finetune: int
+
+    def for_phase(self, phase):
+        return self.finetune if phase == 'finetune' else self.increment
+
+    @property
+    def label(self):
+        return f'{self.increment}+{self.finetune}'
+
+
+FORMAL = EpochSchedule(50, 20)
+COMPRESSED = EpochSchedule(10, 3)
+FINETUNE_ABLATION = EpochSchedule(50, 3)
+
+
+def project_recipe(args):
+    """Identify the project method independently of the schedule and score gates."""
+    if getattr(args, 'g1_6_11', False):
+        if getattr(args, 'g1_5', False):
+            raise ValueError('Choose either --g1-6-11 or --g1-5')
+        return 'g1_6_11'
+    if getattr(args, 'g1_5', False):
+        return 'g1_5'
+    return None
+
+
+def project_schedule(args):
+    """Use the same budget in the launcher, the training phase and checkpoint checks."""
+    recipe = project_recipe(args)
+    full_10plus3 = getattr(args, 'full_10plus3', False)
+    compressed = getattr(args, 'compressed_10plus3', False)
+    ablation = getattr(args, 'ablation_50plus3', False)
+    if compressed and (not recipe or ablation):
+        raise ValueError('--compressed-10plus3 requires --g1-6-11 or --g1-5 without --ablation-50plus3')
+    if ablation and recipe != 'g1_5':
+        raise ValueError('--ablation-50plus3 requires --g1-5')
+    if full_10plus3 and recipe:
+        raise ValueError('--full-10plus3 is a separate ungated plan')
+    if full_10plus3 or compressed:
+        return COMPRESSED
+    if recipe:
+        return FINETUNE_ABLATION if ablation else FORMAL
+    return None
 
 
 def valid_10plus3_layout(panels, world_size, batch_size):
@@ -146,7 +191,7 @@ def configure_run(args):
         raise ValueError('Task 2 LR comparison requires the 1x2 M discovery panel run')
     increment_drop8 = drop8 and args.owod_phase == 'increment'
     if panels and (not args.full_10plus3 or args.owod_screening or args.screen_author_eval
-                   or args.g1_5 or getattr(args, 'owod_fit_diagnostic', None)):
+                   or project_recipe(args) or getattr(args, 'owod_fit_diagnostic', None)):
         raise ValueError('Training-source panels require a dedicated 10+3 plan')
     if getattr(args, 'task2_refill_same_class_overlap', False) and not getattr(args, 'task2_protected_refill', False):
         raise ValueError('Same-class overlap requires Task 2 protected refill')
@@ -232,7 +277,7 @@ def configure_run(args):
         raise ValueError('Use a rank feature gradient scale in [0, 1] or the legacy detach switch')
     if getattr(args, 'screen_coverage_rank', False):
         if (not detach_rank or small_box_supervision or getattr(args, 'g1_6_bank', False)
-                or getattr(args, 'g1_5', False) or not args.owod_screening or not args.owod_manifest
+                or project_recipe(args) or not args.owod_screening or not args.owod_manifest
                 or args.owod_stage != 0 or args.owod_phase != 'increment' or args.screen_author_eval
                 or instance_mode != 'matched' or not args.owod_discovery):
             raise ValueError('Coverage ranking requires isolated Task 1 matched screening with detached features')
@@ -254,13 +299,21 @@ def configure_run(args):
         raise ValueError('Decoder/bbox LR multiplier must be in (0, 1] and requires decoder-bbox when reduced')
     screening_branch = getattr(args, 'screen_branch_checkpoint', '') and getattr(args, 'screen_author_eval', False)
     fit_branch = getattr(args, 'owod_fit_diagnostic', None) and opens_decoder
-    short = getattr(args, 'full_10plus3', False)
-    formal_candidate = getattr(args, 'g1_5', False) or (short and args.owod_discovery)
-    if short:
-        ft = args.owod_phase == 'finetune'
-        epochs = G1_5_FINETUNE_EPOCHS if ft else FULL_INCREMENT_EPOCHS
-        rates = G1_5_FINETUNE_LR if ft else G1_5_INCREMENT_LR
-        if (args.g1_5 or not args.owod_manifest or args.owod_stage not in range(4)
+    schedule = project_schedule(args)
+    # The legacy plan and both G1-6-11 schedules share Task 1.
+    full_10plus3 = getattr(args, 'full_10plus3', False)
+    gated_recipe = project_recipe(args)
+    use_g1_6_11 = gated_recipe == 'g1_6_11' or full_10plus3
+    locked_discovery = bool(gated_recipe) or (full_10plus3 and args.owod_discovery)
+    if schedule:
+        epochs = schedule.for_phase(args.owod_phase)
+        rates = G1_5_FINETUNE_LR if args.owod_phase == 'finetune' else G1_5_INCREMENT_LR
+        if gated_recipe:
+            # Retain the existing g1_5_schedule checkpoint field for older runs.
+            setattr(args, f'{gated_recipe}_schedule', schedule.label)
+            args.formal = args.paper_schedule = schedule == FORMAL
+    if use_g1_6_11:
+        if (not args.owod_manifest or args.owod_stage not in range(4)
                 or args.owod_recipe != 'ow-detr-paper' or not args.backbone_weights
                 or args.owod_screening or getattr(args, 'owod_fit_diagnostic', None) or args.skip_eval
                 or args.seed != 42 or args.batch_size not in ((1, 2) if panels else (1,))
@@ -269,18 +322,15 @@ def configure_run(args):
                 or (args.lr, args.lr_backbone) != rates or args.num_queries != 100
                 or args.paper_baseline or args.with_tree or args.discovery_warmup != 1
                 or (not args.owod_discovery and (args.graph_routed_adapter or args.old_class_distillation))):
-            raise ValueError('Expected the full-data 10+3 discovery or control plan')
+            raise ValueError('Unexpected G1-6-11 or control training configuration')
     if getattr(args, 'g1_6_bank', False):
-        if (formal_candidate or not args.owod_manifest or not args.owod_discovery or args.owod_stage != 0
+        if (locked_discovery or not args.owod_manifest or not args.owod_discovery or args.owod_stage != 0
                 or args.owod_phase != 'increment' or not args.owod_screening or getattr(args, 'masks', False)):
             raise ValueError('The G1-6 bank is a Task 1 increment diagnostic on a sealed screening subset, not a G1-5 formal chain')
         if getattr(args, 'world_size', 1) != 1:
             raise ValueError('The G1-6 bank keeps a rank-local store and supports one process only')
-    if formal_candidate:
+    if locked_discovery:
         stage = args.owod_stage
-        finetune = args.owod_phase == 'finetune'
-        epochs = G1_5_FINETUNE_EPOCHS if finetune else (FULL_INCREMENT_EPOCHS if short else G1_5_INCREMENT_EPOCHS)
-        rates = G1_5_FINETUNE_LR if finetune else G1_5_INCREMENT_LR
         if (not args.owod_manifest or stage not in range(4) or args.owod_recipe != 'ow-detr-paper'
                 or not args.owod_discovery or not args.graph_routed_adapter or instance_mode != 'matched'
                 or args.discovery_scoring != 'focal' or localization != ('decoder-bbox' if stage else 'frozen')
@@ -290,10 +340,10 @@ def configure_run(args):
                 or (args.epochs, args.lr_drop, args.eval_interval) != (epochs, 8 if increment_drop8 else epochs, epochs)
                 or (args.lr, args.lr_backbone) != rates):
             raise ValueError('Expected the locked full-data discovery schedule')
-        args.discovery_duplicate_novelty_iou = .5 if stage == 0 and not short else None
+        args.discovery_duplicate_novelty_iou = .5 if stage == 0 and gated_recipe == 'g1_5' else None
         args.discovery_ambiguous_objectness_weight = 1.
     if opens_decoder and not (
-            (formal_candidate and localization == 'decoder-bbox') or
+            (locked_discovery and localization == 'decoder-bbox') or
             ((screening_branch or fit_branch)
              and getattr(args, 'graph_routed_adapter', False) and args.owod_stage == 1)):
         raise ValueError('decoder-bbox requires the G1-5 chain or a shared-parent Task 2 diagnostic')
@@ -432,7 +482,7 @@ def configure_run(args):
         raise ValueError('Panel chains require the pinned DINO R50 backbone')
     args.owod_evaluation = manifest['evaluation']
     args.owod_protocol = manifest['protocol']
-    if short:
+    if use_g1_6_11:
         args.full_task1_balance = (proposal_size_balance(read_json(expected_train), record['classes'])
                                    if args.owod_discovery and args.owod_stage == 0 else None)
     if getattr(args, 'screen_coverage_rank', False) and args.owod_protocol != 'm-owodb':
@@ -564,7 +614,7 @@ def configure_run(args):
                 raise ValueError('Discovery preservation requires its preceding --pretrained checkpoint, also on resume')
             args.old_class_distillation = True
             args.distill_old_class_ids = list(previous)
-            if ((formal_candidate and phase == 'finetune')
+            if ((locked_discovery and phase == 'finetune')
                     or 'current_distill' in getattr(args, 'owod_fit_masked_finetune_protections', ())):
                 args.distill_old_class_ids = list(args.owod_current_class_ids)
         if getattr(args, 'screen_no_distill', False):
@@ -690,22 +740,28 @@ def validate_checkpoint(args, checkpoint, resume=False):
         raise ValueError('Checkpoint belongs to an old/custom/different benchmark manifest')
     if getattr(saved, 'owod_recipe', None) != args.owod_recipe:
         raise ValueError('Training recipe changed within the checkpoint chain')
-    short = getattr(args, 'full_10plus3', False)
-    if not archived_parent and short != getattr(saved, 'full_10plus3', False):
-        raise ValueError('The 10+3 chain requires its own full-data checkpoints')
-    if short and not archived_parent:
+    schedule = project_schedule(args)
+    full_10plus3 = getattr(args, 'full_10plus3', False)
+    gated_recipe = project_recipe(args)
+    if project_recipe(saved) != gated_recipe:
+        raise ValueError('Cannot mix G1-6-11, G1-5 and other checkpoint chains')
+    if not archived_parent and full_10plus3 != getattr(saved, 'full_10plus3', False):
+        raise ValueError('--full-10plus3 requires its own checkpoints')
+    if (full_10plus3 or gated_recipe == 'g1_6_11') and not archived_parent:
         if getattr(args, 'panel_task2_drop8', False) != getattr(saved, 'panel_task2_drop8', False):
             raise ValueError('Cannot mix Task 2 LR comparison and original panel weights')
-        expected_epochs = G1_5_FINETUNE_EPOCHS if saved.owod_phase == 'finetune' else FULL_INCREMENT_EPOCHS
+        expected_epochs = schedule.for_phase(saved.owod_phase)
         if (saved.epochs != expected_epochs or saved.seed != args.seed
                 or not valid_10plus3_layout(panels, saved.world_size, saved.batch_size)
                 or (saved.world_size, saved.batch_size) != (args.world_size, args.batch_size)):
-            raise ValueError('Changed 10+3 checkpoint budget')
+            raise ValueError('Checkpoint training budget or GPU layout changed')
         if resume and saved.full_task1_balance != args.full_task1_balance:
             raise ValueError('Changed full-data proposal weights on resume')
-    formal_candidate = getattr(args, 'g1_5', False) or (short and args.owod_discovery)
-    if getattr(saved, 'g1_5', False) != getattr(args, 'g1_5', False):
-        raise ValueError('G1-5 checkpoints must stay within their formal chain')
+    locked_discovery = bool(gated_recipe) or (full_10plus3 and args.owod_discovery)
+    if gated_recipe and (
+            getattr(saved, f'{gated_recipe}_schedule', None) != schedule.label
+            or saved.epochs != schedule.for_phase(saved.owod_phase)):
+        raise ValueError('Schedule mismatch. Resume checkpoints with their original checkout and plan.')
     if bool(getattr(saved, 'g1_6_bank', False)) != bool(getattr(args, 'g1_6_bank', False)):
         raise ValueError('G1-6 bank setting changed within the checkpoint chain')
     if bool(getattr(saved, 'activation_checkpointing', False)) != bool(getattr(args, 'activation_checkpointing', False)):
@@ -773,8 +829,8 @@ def validate_checkpoint(args, checkpoint, resume=False):
                 raise ValueError(f'Graph adapter checkpoint cannot change {field}')
         if not branching and getattr(saved, 'graph_routing', 'hard') != getattr(args, 'graph_routing', 'hard'):
             raise ValueError('Graph adapter checkpoint cannot change graph_routing')
-        formal_first_transition = formal_candidate and not resume and args.owod_stage == 1 and args.owod_phase == 'increment'
-        if (not branching and not registered_adaptation and not formal_first_transition
+        first_transition = locked_discovery and not resume and args.owod_stage == 1 and args.owod_phase == 'increment'
+        if (not branching and not registered_adaptation and not first_transition
                 and getattr(saved, 'graph_localization', 'frozen') != getattr(args, 'graph_localization', 'frozen')):
             raise ValueError('Graph adapter checkpoint cannot change graph_localization')
         for field in ('graph_adapter_rank', 'graph_adapter_last_n', 'graph_risk_beta',

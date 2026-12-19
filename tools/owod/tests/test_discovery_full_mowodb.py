@@ -34,7 +34,7 @@ def test_g1_5_plan_preserves_the_registered_phase_and_teacher_scope(inputs):
     plan = run_benchmark.build_plan(inputs)
     assert plan['g1_5']['effective_batch_size'] == 2
     phases = [run for run in plan['runs'] if run.get('kind') != 'calibration']
-    assert [run['epochs'] for run in phases] == [50, 50, 3, 50, 3, 50, 3]
+    assert [run['epochs'] for run in phases] == [50, 50, 20, 50, 20, 50, 20]
     previous = None
     for run in phases:
         command = run['command']
