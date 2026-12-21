@@ -189,6 +189,11 @@ def configure_run(args):
                       and args.owod_stage == 1 and args.owod_phase in ('increment', 'finetune')
                       and args.batch_size == 2 and getattr(args, 'world_size', 1) == 1):
         raise ValueError('Task 2 LR comparison requires the 1x2 M discovery panel run')
+    old_pseudo_filter = getattr(args, 'discovery_filter_teacher_old_pseudo', False)
+    if old_pseudo_filter and not (panels and args.full_10plus3 and args.owod_discovery
+                                  and args.owod_stage == 1 and args.owod_phase in ('increment', 'finetune')
+                                  and args.batch_size == 2 and getattr(args, 'world_size', 1) == 1):
+        raise ValueError('Teacher old-box pseudo filter requires the 1x2 M discovery Task 2 panel run')
     increment_drop8 = drop8 and args.owod_phase == 'increment'
     if panels and (not args.full_10plus3 or args.owod_screening or args.screen_author_eval
                    or project_recipe(args) or getattr(args, 'owod_fit_diagnostic', None)):
@@ -750,6 +755,8 @@ def validate_checkpoint(args, checkpoint, resume=False):
     if (full_10plus3 or gated_recipe == 'g1_6_11') and not archived_parent:
         if getattr(args, 'panel_task2_drop8', False) != getattr(saved, 'panel_task2_drop8', False):
             raise ValueError('Cannot mix Task 2 LR comparison and original panel weights')
+        if getattr(args, 'discovery_filter_teacher_old_pseudo', False) != getattr(saved, 'discovery_filter_teacher_old_pseudo', False):
+            raise ValueError('Cannot mix Teacher old-box pseudo filter and unfiltered panel weights')
         expected_epochs = schedule.for_phase(saved.owod_phase)
         if (saved.epochs != expected_epochs or saved.seed != args.seed
                 or not valid_10plus3_layout(panels, saved.world_size, saved.batch_size)

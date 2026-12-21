@@ -389,10 +389,17 @@ class DiscoveryCriterion(nn.Module):
         self.background_negative = getattr(args, 'discovery_background_negative', False)
         self.ambiguous_objectness_weight = getattr(args, 'discovery_ambiguous_objectness_weight', 1.)
         self.duplicate_novelty_iou = getattr(args, 'discovery_duplicate_novelty_iou', None)
+        self.teacher_old_pseudo_filter = getattr(args, 'discovery_filter_teacher_old_pseudo', False)
+        self.teacher_old_pseudo_score = getattr(args, 'discovery_filter_teacher_old_score', .3)
+        self.teacher_old_pseudo_iou = getattr(args, 'discovery_filter_teacher_old_iou', .3)
         if not 0 < self.ambiguous_objectness_weight <= 1:
             raise ValueError('Ambiguous objectness weight must be in (0, 1]')
         if self.duplicate_novelty_iou is not None and not 0 < self.duplicate_novelty_iou < 1:
             raise ValueError('Duplicate novelty IoU must be in (0, 1)')
+        if not 0 < self.teacher_old_pseudo_score <= 1:
+            raise ValueError('Teacher old pseudo filter score must be in (0, 1]')
+        if not 0 < self.teacher_old_pseudo_iou < 1:
+            raise ValueError('Teacher old pseudo filter IoU must be in (0, 1)')
         if not math.isfinite(self.known_rank_coef) or self.known_rank_coef < 0:
             raise ValueError('discovery_known_rank_coef must be finite and nonnegative')
         if not math.isfinite(self.feature_grad_scale) or not 0 <= self.feature_grad_scale <= 1:
@@ -527,12 +534,15 @@ class DiscoveryCriterion(nn.Module):
         indices = self.matcher(outputs, targets)
         teacher = outputs.get('discovery_teacher') if self.training and self.epoch >= self.warmup else None
         relax_ambiguous = teacher is not None and self.ambiguous_objectness_weight < 1
+        exclude_boxes = outputs.get('discovery_old_teacher_boxes') if self.teacher_old_pseudo_filter else None
         with scope('candidates'):
             candidates = mine_candidates(outputs, targets, indices, self.known_ids, teacher,
                                          self.top_k, self.saliency_threshold, self.consistency_threshold,
                                          saliency_top_points=self.saliency_top_points,
                                          saliency_match_count=self.saliency_match_count,
-                                         mark_ambiguous_negatives=relax_ambiguous)
+                                         mark_ambiguous_negatives=relax_ambiguous,
+                                         exclude_boxes=exclude_boxes,
+                                         exclude_iou=self.teacher_old_pseudo_iou)
         pseudo, background, confidence = (candidates[k] for k in ('pseudo', 'background', 'weights'))
         positive = torch.zeros_like(pseudo)
         semantic = torch.full_like(pseudo, -1, dtype=torch.long)

@@ -27,6 +27,7 @@ from models.graph_local.lora import lora_delta_vector
 from models.graph_local.routed_adapter import mask_inactive_adapter_gradients
 from models.graph_local.pseudo_labels import select_teacher_pseudo_labels
 from models.owod_benchmark_eval import evaluate_author_benchmark
+from util.box_ops import box_cxcywh_to_xyxy
 from util.runtime_profile import scope
 
 
@@ -113,6 +114,15 @@ def train_one_epoch(model: torch.nn.Module, criterion: torch.nn.Module,
             from models.graph_local.discovery_candidates import flip_samples
             with scope('ema_teacher_forward'):
                 outputs['discovery_teacher'] = teacher_prediction(discovery_teacher, flip_samples(samples), 'discovery')
+        if (getattr(criterion, 'teacher_old_pseudo_filter', False)
+                and teacher_outputs is not None and distill_old_class_ids
+                and discovery_epoch >= getattr(criterion, 'warmup', 0)):
+            score_thr = float(getattr(criterion, 'teacher_old_pseudo_score', .3))
+            old_scores = teacher_outputs['pred_logits'][..., list(distill_old_class_ids)].sigmoid().amax(-1)
+            old_boxes_xyxy = box_cxcywh_to_xyxy(teacher_outputs['pred_boxes'].detach())
+            outputs['discovery_old_teacher_boxes'] = [
+                old_boxes_xyxy[i, old_scores[i] >= score_thr] for i in range(old_boxes_xyxy.shape[0])
+            ]
         with scope('criterion'):
             loss_dict = criterion(outputs, completed_targets)
         weight_dict = dict(criterion.weight_dict)

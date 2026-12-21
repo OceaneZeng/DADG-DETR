@@ -208,6 +208,10 @@ def get_args_parser():
                                                          'decoder-bbox-increment-quality', 'decoder-bbox-increment-encoder-ffn'),
                         default='frozen')
     parser.add_argument('--discovery-scoring', choices=('hierarchical', 'focal'), default='hierarchical')
+    parser.add_argument('--discovery-filter-teacher-old-pseudo', action='store_true',
+                        help='Exclude pseudo-unknown candidates overlapping high-confidence teacher old-class boxes')
+    parser.add_argument('--discovery-filter-teacher-old-score', type=float, default=0.3)
+    parser.add_argument('--discovery-filter-teacher-old-iou', type=float, default=0.3)
     parser.add_argument('--task2-protected-refill', action='store_true',
                         help='Use one repeated Previous detection slot for unknown discovery in Task 2 finetune evaluation')
     parser.add_argument('--task2-refill-same-class-overlap', action='store_true',

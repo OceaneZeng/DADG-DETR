@@ -138,7 +138,8 @@ def select_with_original_count(boxes, eligible, scores, original, *, duplicate_q
 @torch.no_grad()
 def mine_candidates(outputs, targets, indices, known_ids, teacher=None, top_k=5,
                     saliency_threshold=.65, consistency_threshold=.5, *, gate_trace=None,
-                    saliency_top_points=None, saliency_match_count=False, mark_ambiguous_negatives=False):
+                    saliency_top_points=None, saliency_match_count=False, mark_ambiguous_negatives=False,
+                    exclude_boxes=None, exclude_iou=.3):
     saliency = saliency_in_boxes(outputs['attention_feature'], outputs['pred_boxes'],
                                 outputs['image_sizes'], outputs['padded_size'])
     known = outputs['pred_logits'][..., known_ids].sigmoid().amax(-1)
@@ -172,6 +173,9 @@ def mine_candidates(outputs, targets, indices, known_ids, teacher=None, top_k=5,
             overlap = box_iou(box_cxcywh_to_xyxy(box),
                               box_cxcywh_to_xyxy(targets[batch]['boxes']))[0]
             exclude |= overlap.amax(-1) > .3
+        if exclude_boxes is not None and exclude_boxes[batch].numel():
+            old_overlap = box_iou(box_cxcywh_to_xyxy(box), exclude_boxes[batch])[0]
+            exclude |= old_overlap.amax(-1) > exclude_iou
         eligible = valid & ~exclude
         if ambiguous is not None:
             ambiguous[batch] = eligible & (saliency[batch] >= .15) & (saliency[batch] < saliency_threshold)
