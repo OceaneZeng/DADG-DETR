@@ -297,6 +297,7 @@ def test_teacher_completion_filters_ground_truth_overlap_and_adds_old_boxes():
     }
     targets = [{
         "labels": torch.tensor([2]),
+        "source_objects": torch.tensor([17]),
         "boxes": torch.tensor([[0.5, 0.5, 0.2, 0.2]]),
         "area": torch.tensor([0.04]),
         "iscrowd": torch.tensor([0]),
@@ -308,6 +309,9 @@ def test_teacher_completion_filters_ground_truth_overlap_and_adds_old_boxes():
     assert counts == [1]
     assert completed[0]["labels"].tolist() == [2, 1]
     assert completed[0]["boxes"].shape[0] == 2
+    keep = torch.isin(completed[0]["labels"], torch.tensor([1, 2]))
+    assert completed[0]["source_objects"][keep].tolist() == [17, -1]
+    assert targets[0]["source_objects"].tolist() == [17]
 
 
 def test_teacher_completion_keeps_overlapping_boxes_from_different_classes():

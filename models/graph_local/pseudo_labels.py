@@ -83,6 +83,11 @@ def select_teacher_pseudo_labels(outputs: Dict[str, torch.Tensor],
             pseudo_labels = labels[candidate].detach()
             merged["boxes"] = torch.cat([merged["boxes"], pseudo_boxes], dim=0)
             merged["labels"] = torch.cat([merged["labels"], pseudo_labels], dim=0)
+            if "source_objects" in merged:
+                # Teacher boxes have no source annotation or instance-transfer match.
+                source_ids = merged["source_objects"]
+                merged["source_objects"] = torch.cat([
+                    source_ids, source_ids.new_full((candidate.numel(),), -1)])
             if "iscrowd" in merged:
                 merged["iscrowd"] = torch.cat([
                     merged["iscrowd"], torch.zeros(
