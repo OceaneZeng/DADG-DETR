@@ -205,13 +205,16 @@ def get_args_parser():
     parser.add_argument('--graph-route-loss-coef', type=float, default=1.0)
     parser.add_argument('--graph-routing', choices=('hard', 'soft'), default='hard')
     parser.add_argument('--graph-localization', choices=('frozen', 'bbox-last', 'cross-attn-last', 'decoder-bbox',
-                                                         'decoder-bbox-increment-quality', 'decoder-bbox-increment-encoder-ffn'),
+                                                         'decoder-bbox-increment-quality', 'decoder-bbox-increment-encoder-ffn',
+                                                         'decoder-bbox-increment-encoder'),
                         default='frozen')
     parser.add_argument('--discovery-scoring', choices=('hierarchical', 'focal'), default='hierarchical')
     parser.add_argument('--discovery-filter-teacher-old-pseudo', action='store_true',
                         help='Exclude pseudo-unknown candidates overlapping high-confidence teacher old-class boxes')
     parser.add_argument('--discovery-filter-teacher-old-score', type=float, default=0.3)
     parser.add_argument('--discovery-filter-teacher-old-iou', type=float, default=0.3)
+    parser.add_argument('--l2-fast-subset', default='',
+                        help='JSON file pinning subsampled Task 2 increment_train/known annotations derived from sealed training panels')
     parser.add_argument('--task2-protected-refill', action='store_true',
                         help='Use one repeated Previous detection slot for unknown discovery in Task 2 finetune evaluation')
     parser.add_argument('--task2-refill-same-class-overlap', action='store_true',

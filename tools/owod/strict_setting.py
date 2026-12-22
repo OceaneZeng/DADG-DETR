@@ -194,6 +194,11 @@ def configure_run(args):
                                   and args.owod_stage == 1 and args.owod_phase in ('increment', 'finetune')
                                   and args.batch_size == 2 and getattr(args, 'world_size', 1) == 1):
         raise ValueError('Teacher old-box pseudo filter requires the 1x2 M discovery Task 2 panel run')
+    l2_fast = getattr(args, 'l2_fast_subset', '')
+    if l2_fast and not (panels and args.full_10plus3 and args.owod_discovery
+                        and args.owod_stage == 1 and args.owod_phase in ('increment', 'finetune')
+                        and args.batch_size == 2 and getattr(args, 'world_size', 1) == 1):
+        raise ValueError('L2-Fast subset requires the 1x2 M discovery Task 2 panel run')
     increment_drop8 = drop8 and args.owod_phase == 'increment'
     if panels and (not args.full_10plus3 or args.owod_screening or args.screen_author_eval
                    or project_recipe(args) or getattr(args, 'owod_fit_diagnostic', None)):
@@ -336,19 +341,21 @@ def configure_run(args):
             raise ValueError('The G1-6 bank keeps a rank-local store and supports one process only')
     if locked_discovery:
         stage = args.owod_stage
+        allowed_loc = ('decoder-bbox', 'decoder-bbox-increment-encoder') if (l2_fast and stage == 1) else (('decoder-bbox',) if stage else ('frozen',))
+        expected_tuple = (args.epochs, args.epochs, args.epochs) if l2_fast else (epochs, 8 if increment_drop8 else epochs, epochs)
         if (not args.owod_manifest or stage not in range(4) or args.owod_recipe != 'ow-detr-paper'
                 or not args.owod_discovery or not args.graph_routed_adapter or instance_mode != 'matched'
-                or args.discovery_scoring != 'focal' or localization != ('decoder-bbox' if stage else 'frozen')
+                or args.discovery_scoring != 'focal' or localization not in allowed_loc
                 or args.owod_screening or getattr(args, 'owod_fit_diagnostic', None) or args.skip_eval
                 or args.discovery_no_keep or args.task2_protected_refill or args.discovery_known_rank_coef != 0.
                 or args.distill_class_coef != 2. or args.distill_bbox_coef != 5. or decoder_bbox_lr_mult != 1.
-                or (args.epochs, args.lr_drop, args.eval_interval) != (epochs, 8 if increment_drop8 else epochs, epochs)
+                or (args.epochs, args.lr_drop, args.eval_interval) != expected_tuple
                 or (args.lr, args.lr_backbone) != rates):
             raise ValueError('Expected the locked full-data discovery schedule')
         args.discovery_duplicate_novelty_iou = .5 if stage == 0 and gated_recipe == 'g1_5' else None
         args.discovery_ambiguous_objectness_weight = 1.
     if opens_decoder and not (
-            (locked_discovery and localization == 'decoder-bbox') or
+            (locked_discovery and localization in (('decoder-bbox', 'decoder-bbox-increment-encoder') if l2_fast else ('decoder-bbox',))) or
             ((screening_branch or fit_branch)
              and getattr(args, 'graph_routed_adapter', False) and args.owod_stage == 1)):
         raise ValueError('decoder-bbox requires the G1-5 chain or a shared-parent Task 2 diagnostic')
@@ -453,7 +460,21 @@ def configure_run(args):
     if phase == 'finetune' and args.owod_stage == 0:
         raise ValueError('Task 1 has no incremental balanced-finetuning phase')
     expected_train = files['increment_train' if phase == 'increment' else 'train']
-    for field, expected in [('train_ann', expected_train), ('val_ann', files['known' if panels else 'full_val'])]:
+    expected_val = files['known' if panels else 'full_val']
+    if l2_fast:
+        spec_path = Path(l2_fast).resolve()
+        spec = read_json(spec_path)
+        if spec.get('parent_panel_sha256') != panels[1] or spec.get('paper_comparable') is not False:
+            raise ValueError('L2-Fast subset must match the sealed training-panels SHA-256')
+        for key in ('increment_train', 'known'):
+            target = Path(spec['files'][key])
+            if file_sha256(target) != spec['sha256'][key]:
+                raise ValueError(f'L2-Fast subset file changed: {target}')
+        if phase == 'increment':
+            expected_train = Path(spec['files']['increment_train'])
+        expected_val = Path(spec['files']['known'])
+        args.l2_fast_subset_sha256 = file_sha256(spec_path)
+    for field, expected in [('train_ann', expected_train), ('val_ann', expected_val)]:
         supplied = getattr(args, field, '')
         if supplied and file_sha256(Path(supplied)) != file_sha256(expected):
             raise ValueError(f'{field} does not match the official {phase} phase; {RETIRED_MESSAGE}')
@@ -607,12 +628,18 @@ def configure_run(args):
             args.val_ann = str(files['full_val'])
             args.owod_evaluation = manifest['evaluation']
     if getattr(args, 'owod_discovery', False):
+        discovery_teacher_completion = (
+            args.teacher_completion and args.owod_stage == 1 and args.owod_phase == 'increment'
+            and (bool(getattr(args, 'owod_screening', '')) or bool(panels))
+            and not getattr(args, 'discovery_filter_teacher_old_pseudo', False)
+            and set(args.teacher_old_class_ids or ()) == set(previous)
+        )
         if (args.discovery_capacity < 1 or args.discovery_top_k < 1 or args.discovery_warmup < 0
                 or not math.isfinite(args.discovery_min_support) or args.discovery_min_support <= 0
                 or any(not math.isfinite(value) or not 0 < value <= 1 for value in
                        (args.discovery_transfer_threshold, args.discovery_saliency_threshold,
                         args.discovery_consistency_threshold))
-                or args.teacher_completion):
+                or (args.teacher_completion and not discovery_teacher_completion)):
             raise ValueError('Invalid discovery configuration or unsupported external teacher combination')
         if args.owod_stage > 0 and not args.discovery_no_keep:
             if not args.pretrained:
@@ -757,7 +784,11 @@ def validate_checkpoint(args, checkpoint, resume=False):
             raise ValueError('Cannot mix Task 2 LR comparison and original panel weights')
         if getattr(args, 'discovery_filter_teacher_old_pseudo', False) != getattr(saved, 'discovery_filter_teacher_old_pseudo', False):
             raise ValueError('Cannot mix Teacher old-box pseudo filter and unfiltered panel weights')
-        expected_epochs = schedule.for_phase(saved.owod_phase)
+        if getattr(args, 'l2_fast_subset_sha256', None) != getattr(saved, 'l2_fast_subset_sha256', None):
+            raise ValueError('Cannot mix L2-Fast subset and full panel weights')
+        if resume and bool(getattr(args, 'teacher_completion', False)) != bool(getattr(saved, 'teacher_completion', False)):
+            raise ValueError('Cannot change teacher_completion on resume')
+        expected_epochs = saved.epochs if getattr(args, 'l2_fast_subset_sha256', None) else schedule.for_phase(saved.owod_phase)
         if (saved.epochs != expected_epochs or saved.seed != args.seed
                 or not valid_10plus3_layout(panels, saved.world_size, saved.batch_size)
                 or (saved.world_size, saved.batch_size) != (args.world_size, args.batch_size)):

@@ -140,7 +140,8 @@ def configure_trainable(model, current_ids, known_ids, finetune=False, localizat
     """Increment: current bank/rows only. Balanced FT: all banks/known rows."""
     handles, _ = freeze_for_class_ids(model, known_ids if finetune else current_ids)
     if localization not in ('frozen', 'bbox-last', 'cross-attn-last', 'decoder-bbox',
-                            'decoder-bbox-increment-quality', 'decoder-bbox-increment-encoder-ffn'):
+                            'decoder-bbox-increment-quality', 'decoder-bbox-increment-encoder-ffn',
+                            'decoder-bbox-increment-encoder'):
         raise ValueError('Unknown localization adaptation policy')
     if localization == 'bbox-last':
         detector = model.detr if hasattr(model, 'detr') else model
@@ -150,7 +151,8 @@ def configure_trainable(model, current_ids, known_ids, finetune=False, localizat
             head.layers[-1].requires_grad_(True)
     elif localization == 'cross-attn-last':
         target_decoder_layers(model, 1)[0].cross_attn.requires_grad_(True)
-    elif localization in ('decoder-bbox', 'decoder-bbox-increment-quality', 'decoder-bbox-increment-encoder-ffn'):
+    elif localization in ('decoder-bbox', 'decoder-bbox-increment-quality',
+                          'decoder-bbox-increment-encoder-ffn', 'decoder-bbox-increment-encoder'):
         open_decoder_and_bbox(model)
         if localization == 'decoder-bbox-increment-quality':
             detector = model.detr if hasattr(model, 'detr') else model
@@ -164,6 +166,11 @@ def configure_trainable(model, current_ids, known_ids, finetune=False, localizat
             for projection in (layer.linear1, layer.linear2):
                 projection.requires_grad_(not finetune)
             print('Final encoder FFN trainable:', not finetune, flush=True)
+        if localization == 'decoder-bbox-increment-encoder':
+            detector = model.detr if hasattr(model, 'detr') else model
+            detector.transformer.encoder.requires_grad_(not finetune)
+            detector.backbone.requires_grad_(not finetune)
+            print('Encoder and backbone trainable:', not finetune, flush=True)
     current = set(current_ids)
     for module in model.modules():
         if isinstance(module, RiskRoutedStage):
