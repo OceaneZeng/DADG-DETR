@@ -323,12 +323,13 @@ def configure_run(args):
             setattr(args, f'{gated_recipe}_schedule', schedule.label)
             args.formal = args.paper_schedule = schedule == FORMAL
     if use_g1_6_11:
+        g1_6_11_tuple = (args.epochs, args.epochs, args.epochs) if l2_fast else (epochs, 8 if increment_drop8 else epochs, epochs)
         if (not args.owod_manifest or args.owod_stage not in range(4)
                 or args.owod_recipe != 'ow-detr-paper' or not args.backbone_weights
                 or args.owod_screening or getattr(args, 'owod_fit_diagnostic', None) or args.skip_eval
                 or args.seed != 42 or args.batch_size not in ((1, 2) if panels else (1,))
                 or args.sgd or args.pause_after_epochs
-                or (args.epochs, args.lr_drop, args.eval_interval) != (epochs, 8 if increment_drop8 else epochs, epochs)
+                or (args.epochs, args.lr_drop, args.eval_interval) != g1_6_11_tuple
                 or (args.lr, args.lr_backbone) != rates or args.num_queries != 100
                 or args.paper_baseline or args.with_tree or args.discovery_warmup != 1
                 or (not args.owod_discovery and (args.graph_routed_adapter or args.old_class_distillation))):
