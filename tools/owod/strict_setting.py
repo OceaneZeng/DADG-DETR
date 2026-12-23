@@ -474,6 +474,11 @@ def configure_run(args):
         if phase == 'increment':
             expected_train = Path(spec['files']['increment_train'])
         expected_val = Path(spec['files']['known'])
+        # VOC tie ordering must follow the sealed subset, not its larger parent panel.
+        order = [image['owod_source_id'] for image in read_json(expected_val)['images']]
+        if len(set(order)) != len(order) or not set(order).issubset(manifest['evaluation']['image_source_ids']):
+            raise ValueError('L2-Fast validation IDs must be unique members of the sealed known panel')
+        manifest['evaluation']['image_source_ids'] = order
         args.l2_fast_subset_sha256 = file_sha256(spec_path)
     for field, expected in [('train_ann', expected_train), ('val_ann', expected_val)]:
         supplied = getattr(args, field, '')
