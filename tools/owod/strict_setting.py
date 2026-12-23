@@ -183,6 +183,8 @@ def fit_masked_finetune_source(args, plan):
 
 
 def configure_run(args):
+    if getattr(args, 'disable_finetune_pseudo_unknown', False) and not args.owod_discovery:
+        raise ValueError('--disable-finetune-pseudo-unknown requires discovery')
     panels = getattr(args, 'training_panels', None)
     drop8 = getattr(args, 'panel_task2_drop8', False)
     if drop8 and not (panels and args.full_10plus3 and args.owod_discovery
@@ -713,6 +715,9 @@ def validate_checkpoint(args, checkpoint, resume=False):
     offset = getattr(args, 'discovery_pseudo_epoch_offset', 0)
     saved_offset = getattr(saved, 'discovery_pseudo_epoch_offset', 0)
     if resume:
+        if (args.owod_phase == 'finetune' and getattr(saved, 'disable_finetune_pseudo_unknown', False)
+                != getattr(args, 'disable_finetune_pseudo_unknown', False)):
+            raise ValueError('Cannot change pseudo-unknown mining when resuming finetune')
         if getattr(saved, 'task2_protected_refill', False) != getattr(args, 'task2_protected_refill', False):
             raise ValueError('Cannot change Task 2 protected refill on resume')
         if getattr(saved, 'task2_refill_same_class_overlap', False) != getattr(args, 'task2_refill_same_class_overlap', False):

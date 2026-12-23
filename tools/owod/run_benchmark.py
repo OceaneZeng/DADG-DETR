@@ -147,6 +147,9 @@ def build_plan(args):
         raise ValueError('Disabled risk requires an independent task chain, not a shared GNN parent')
     risk_beta = 0. if risk_mode == 'disabled' else getattr(args, 'graph_risk_beta', 2.)
     ramp_epochs = getattr(args, 'discovery_pseudo_ramp_epochs', 0)
+    disable_ft_pseudo = getattr(args, 'disable_finetune_pseudo_unknown', False)
+    if disable_ft_pseudo and not method.startswith('discovery'):
+        raise ValueError('--disable-finetune-pseudo-unknown requires a discovery method')
     objectness_loss = getattr(args, 'discovery_objectness_loss', 'balanced-bce')
     pseudo_normalization = getattr(args, 'discovery_pseudo_normalization', 'weight-sum')
     known_rank_coef = getattr(args, 'discovery_known_rank_coef', 0.)
@@ -316,6 +319,8 @@ def build_plan(args):
                 if no_distill:
                     command += ['--screen-no-distill']
                 command += ['--owod-discovery', '--discovery-scoring', getattr(args, 'discovery_scoring', 'hierarchical')]
+                if disable_ft_pseudo and phase == 'finetune':
+                    command += ['--disable-finetune-pseudo-unknown']
                 if protected_refill and stage == 1 and phase == 'finetune':
                     command += ['--task2-protected-refill']
                     if refill_same_class_overlap:
@@ -535,6 +540,8 @@ def get_args_parser():
                         help='Require a retained same-class box with IoU >= 0.70 before protected refill')
     parser.add_argument('--discovery-pseudo-ramp-epochs', type=int, default=0,
                         help='Experimental v6 pseudo loss ramp after warmup; default 0 keeps v5')
+    parser.add_argument('--disable-finetune-pseudo-unknown', action='store_true',
+                        help='Disable pseudo-unknown mining only in balanced finetune commands')
     parser.add_argument('--discovery-objectness-loss', choices=('balanced-bce', 'focal'), default='balanced-bce')
     parser.add_argument('--discovery-pseudo-normalization', choices=('weight-sum', 'count'), default='weight-sum')
     parser.add_argument('--discovery-known-rank-coef', type=float, default=0.)

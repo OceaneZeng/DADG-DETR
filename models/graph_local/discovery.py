@@ -379,6 +379,8 @@ class DiscoveryCriterion(nn.Module):
         self.weight_dict = base.weight_dict
         self.known_ids = list(args.owod_known_class_ids)
         self.warmup = args.discovery_warmup
+        self.mine_pseudo = not (getattr(args, 'disable_finetune_pseudo_unknown', False)
+                                and args.owod_phase == 'finetune')
         self.pseudo_ramp_epochs = getattr(args, 'discovery_pseudo_ramp_epochs', 0)
         self.objectness_loss = getattr(args, 'discovery_objectness_loss', 'balanced-bce')
         self.pseudo_normalization = getattr(args, 'discovery_pseudo_normalization', 'weight-sum')
@@ -540,6 +542,7 @@ class DiscoveryCriterion(nn.Module):
                                          self.top_k, self.saliency_threshold, self.consistency_threshold,
                                          saliency_top_points=self.saliency_top_points,
                                          saliency_match_count=self.saliency_match_count,
+                                         mine_pseudo=self.mine_pseudo,
                                          mark_ambiguous_negatives=relax_ambiguous,
                                          exclude_boxes=exclude_boxes,
                                          exclude_iou=self.teacher_old_pseudo_iou)
@@ -550,7 +553,7 @@ class DiscoveryCriterion(nn.Module):
             positive[batch, queries] = True
             semantic[batch, queries] = targets[batch]['labels'][matches]
         bank_injected = bank_entries = None
-        if self.bank is not None and teacher is not None:
+        if self.mine_pseudo and self.bank is not None and teacher is not None:
             bank_injected = self.replay_bank(outputs, targets, candidates, positive, pseudo, confidence)
             bank_entries = float(len(self.bank))
         foreground, foreground_weights, proposal_weights = proposal_supervision(

@@ -229,6 +229,8 @@ def get_args_parser():
     parser.add_argument('--discovery-min-support', type=float, default=3.)
     parser.add_argument('--discovery-transfer-threshold', type=float, default=.8)
     parser.add_argument('--discovery-warmup', type=int, default=1)
+    parser.add_argument('--disable-finetune-pseudo-unknown', action='store_true',
+                        help='Skip pseudo-unknown selection and replay only during balanced finetuning')
     parser.add_argument('--discovery-pseudo-epoch-offset', type=int, default=0,
                         help='Continue the increment pseudo-supervision schedule during finetuning')
     parser.add_argument('--discovery-pseudo-ramp-epochs', type=int, default=0,

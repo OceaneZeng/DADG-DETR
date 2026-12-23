@@ -139,7 +139,7 @@ def select_with_original_count(boxes, eligible, scores, original, *, duplicate_q
 def mine_candidates(outputs, targets, indices, known_ids, teacher=None, top_k=5,
                     saliency_threshold=.65, consistency_threshold=.5, *, gate_trace=None,
                     saliency_top_points=None, saliency_match_count=False, mark_ambiguous_negatives=False,
-                    exclude_boxes=None, exclude_iou=.3):
+                    exclude_boxes=None, exclude_iou=.3, mine_pseudo=True):
     saliency = saliency_in_boxes(outputs['attention_feature'], outputs['pred_boxes'],
                                 outputs['image_sizes'], outputs['padded_size'])
     known = outputs['pred_logits'][..., known_ids].sigmoid().amax(-1)
@@ -190,7 +190,10 @@ def mine_candidates(outputs, targets, indices, known_ids, teacher=None, top_k=5,
         if 'geometry_quality' in outputs:
             quality = quality * outputs['geometry_quality'][batch].detach()
         duplicates = [] if gate_trace is not None else None
-        if saliency_match_count and teacher is not None:
+        if not mine_pseudo:
+            # Keep two-view background and ambiguous negatives identical to the control.
+            chosen = queries[:0]
+        elif saliency_match_count and teacher is not None:
             raw_gate = ((saliency[batch] >= saliency_threshold)
                         & (teacher_saliency[batch, maps[batch].clamp_min(0)] >= saliency_threshold))
             original = select_distinct_boxes(box, confident & raw_gate, quality, top_k)
