@@ -2,10 +2,59 @@ import unittest
 from types import SimpleNamespace
 from unittest.mock import patch
 
+import pytest
 import torch.nn as nn
 
+from main import get_args_parser
 from models.graph_local.routed_adapter import configure_trainable
 from tools.owod.strict_setting import configure_run
+
+
+ENCODER = 'decoder-bbox-increment-encoder'
+ENCODER_ONLY = 'decoder-bbox-increment-encoder-only'
+
+
+def _task2_args(localization, backbone_lr, phase='increment', formal=False):
+    epochs = '50' if formal else ('8' if phase == 'increment' else '3')
+    plan = (['--g1-6-11', '--batch_size', '1'] if formal else
+            ['--full-10plus3', '--training-panels', 'seal.json', 'a' * 64, '--l2-fast-subset', 'subset.json'])
+    return get_args_parser().parse_args([
+        *plan, '--owod-manifest', 'manifest.json', '--owod-stage', '1', '--owod-phase', phase,
+        '--owod-recipe', 'ow-detr-paper', '--backbone-weights', 'dino.pth', '--num_queries', '100',
+        '--owod-discovery', '--graph-routed-adapter', '--instance-mode', 'matched', '--discovery-scoring', 'focal',
+        '--graph-localization', localization, '--epochs', epochs, '--lr_drop', epochs, '--eval_interval', epochs,
+        '--lr', '5e-5' if phase == 'increment' else '1.5e-5', '--lr_backbone', str(backbone_lr),
+    ])
+
+
+@pytest.mark.parametrize('localization,backbone_lr,phase,formal', [
+    (ENCODER, 5e-6, 'increment', False),
+    (ENCODER, 1e-6, 'increment', False),
+    (ENCODER_ONLY, 0., 'increment', False),
+    (ENCODER_ONLY, 5e-7, 'finetune', False),
+    ('decoder-bbox', 5e-6, 'increment', True),
+])
+def test_task2_schedule_accepts_registered_rates(localization, backbone_lr, phase, formal):
+    args = _task2_args(localization, backbone_lr, phase, formal)
+    # Stop at the first data lookup, after both real schedule checks.
+    lookup = 'tools.owod.strict_setting.stage_files' if formal else 'tools.owod.training_panels.panel_files'
+    with patch(lookup, side_effect=FileNotFoundError('fixture boundary')):
+        with pytest.raises(FileNotFoundError, match='fixture boundary'):
+            configure_run(args)
+    assert args.lr_backbone_names == ['backbone.0']
+    assert args.lr_backbone == backbone_lr
+    assert args.lr == (5e-5 if phase == 'increment' else 1.5e-5)
+
+
+@pytest.mark.parametrize('localization,backbone_lr,phase,formal', [
+    (ENCODER, 1e-6, 'finetune', False),
+    (ENCODER_ONLY, 5e-6, 'increment', False),
+    ('decoder-bbox', 1e-6, 'increment', True),
+    (ENCODER_ONLY, 0., 'increment', True),
+])
+def test_task2_schedule_rejects_unregistered_rates(localization, backbone_lr, phase, formal):
+    with pytest.raises(ValueError, match='G1-6-11|Encoder-only'):
+        configure_run(_task2_args(localization, backbone_lr, phase, formal))
 
 
 class _DummyBackbone(nn.Module):
@@ -25,7 +74,7 @@ class _DummyTransformer(nn.Module):
         super().__init__()
         self.encoder = _DummyEncoder()
         self.decoder = nn.Module()
-        self.decoder.layers = nn.ModuleList()
+        self.decoder.layers = nn.ModuleList([nn.Linear(4, 4)])
 
 
 class _DummyDetector(nn.Module):
@@ -37,21 +86,20 @@ class _DummyDetector(nn.Module):
         self.bbox_embed = nn.ModuleList([nn.Linear(4, 4)])
 
 
-class TestL2FastTask2Options(unittest.TestCase):
-    def test_decoder_bbox_increment_encoder_policy(self):
+@pytest.mark.parametrize('localization', ['decoder-bbox', ENCODER, ENCODER_ONLY])
+def test_task2_trainable_parameters(localization):
+    for finetune in (False, True):
         model = _DummyDetector()
-        with patch('models.graph_local.routed_adapter.freeze_for_class_ids', return_value=([], [])):
-            with patch('models.graph_local.routed_adapter.open_decoder_and_bbox'):
-                configure_trainable(model, [1, 2], [0, 1, 2], finetune=False,
-                                    localization='decoder-bbox-increment-encoder')
-                self.assertTrue(all(p.requires_grad for p in model.transformer.encoder.parameters()))
-                self.assertTrue(all(p.requires_grad for p in model.backbone.parameters()))
+        configure_trainable(model, [1, 2], [0, 1, 2], finetune=finetune, localization=localization)
+        train_encoder = not finetune and localization in (ENCODER, ENCODER_ONLY)
+        train_backbone = not finetune and localization == ENCODER
+        assert all(p.requires_grad == train_encoder for p in model.transformer.encoder.parameters())
+        assert all(p.requires_grad == train_backbone for p in model.backbone.parameters())
+        assert all(p.requires_grad for p in model.transformer.decoder.parameters())
+        assert all(p.requires_grad for p in model.bbox_embed.parameters())
 
-                configure_trainable(model, [1, 2], [0, 1, 2], finetune=True,
-                                    localization='decoder-bbox-increment-encoder')
-                self.assertTrue(all(not p.requires_grad for p in model.transformer.encoder.parameters()))
-                self.assertTrue(all(not p.requires_grad for p in model.backbone.parameters()))
 
+class TestL2FastTask2Options(unittest.TestCase):
     def test_teacher_completion_allowed_only_in_task2_increment(self):
         def make_args(**overrides):
             base = dict(

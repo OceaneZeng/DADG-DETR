@@ -302,8 +302,12 @@ def configure_run(args):
     if getattr(args, 'screen_author_eval', False) and not getattr(args, 'owod_screening', ''):
         raise ValueError('screen-author-eval requires a verified diagnostic training subset')
     localization = getattr(args, 'graph_localization', 'frozen')
+    encoder_only = localization == 'decoder-bbox-increment-encoder-only'
+    if encoder_only and not l2_fast:
+        raise ValueError('Encoder-only adaptation requires the L2-Fast Task 2 subset')
     decoder_bbox_lr_mult = getattr(args, 'decoder_bbox_lr_mult', 1.)
-    opens_decoder = localization in ('decoder-bbox', 'decoder-bbox-increment-quality', 'decoder-bbox-increment-encoder-ffn')
+    opens_decoder = encoder_only or localization in (
+        'decoder-bbox', 'decoder-bbox-increment-quality', 'decoder-bbox-increment-encoder-ffn')
     if localization == 'decoder-bbox-increment-quality' and instance_mode == 'legacy':
         raise ValueError('Proposal quality training requires the instance proposal model')
     if (not 0 < decoder_bbox_lr_mult <= 1
@@ -320,6 +324,15 @@ def configure_run(args):
     if schedule:
         epochs = schedule.for_phase(args.owod_phase)
         rates = G1_5_FINETUNE_LR if args.owod_phase == 'finetune' else G1_5_INCREMENT_LR
+        # Both L2-Fast arms keep their localization policy across the checkpoint
+        # transition, but only the increment changes the backbone learning rate.
+        if l2_fast and args.owod_stage == 1 and args.owod_phase == 'increment':
+            if encoder_only:
+                rates = (G1_5_INCREMENT_LR[0], 0.)
+            elif localization == 'decoder-bbox-increment-encoder' and args.lr_backbone == 1e-6:
+                if args.lr_backbone_names != ['backbone.0']:
+                    raise ValueError('L2-Fast low LR applies only to backbone.0')
+                rates = (G1_5_INCREMENT_LR[0], 1e-6)
         if gated_recipe:
             # Retain the existing g1_5_schedule checkpoint field for older runs.
             setattr(args, f'{gated_recipe}_schedule', schedule.label)
@@ -344,7 +357,9 @@ def configure_run(args):
             raise ValueError('The G1-6 bank keeps a rank-local store and supports one process only')
     if locked_discovery:
         stage = args.owod_stage
-        allowed_loc = ('decoder-bbox', 'decoder-bbox-increment-encoder') if (l2_fast and stage == 1) else (('decoder-bbox',) if stage else ('frozen',))
+        allowed_loc = ('decoder-bbox',) if stage else ('frozen',)
+        if l2_fast and stage == 1:
+            allowed_loc += ('decoder-bbox-increment-encoder', 'decoder-bbox-increment-encoder-only')
         expected_tuple = (args.epochs, args.epochs, args.epochs) if l2_fast else (epochs, 8 if increment_drop8 else epochs, epochs)
         if (not args.owod_manifest or stage not in range(4) or args.owod_recipe != 'ow-detr-paper'
                 or not args.owod_discovery or not args.graph_routed_adapter or instance_mode != 'matched'
@@ -358,7 +373,7 @@ def configure_run(args):
         args.discovery_duplicate_novelty_iou = .5 if stage == 0 and gated_recipe == 'g1_5' else None
         args.discovery_ambiguous_objectness_weight = 1.
     if opens_decoder and not (
-            (locked_discovery and localization in (('decoder-bbox', 'decoder-bbox-increment-encoder') if l2_fast else ('decoder-bbox',))) or
+            locked_discovery or
             ((screening_branch or fit_branch)
              and getattr(args, 'graph_routed_adapter', False) and args.owod_stage == 1)):
         raise ValueError('decoder-bbox requires the G1-5 chain or a shared-parent Task 2 diagnostic')

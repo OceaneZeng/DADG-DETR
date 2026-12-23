@@ -206,7 +206,8 @@ def get_args_parser():
     parser.add_argument('--graph-routing', choices=('hard', 'soft'), default='hard')
     parser.add_argument('--graph-localization', choices=('frozen', 'bbox-last', 'cross-attn-last', 'decoder-bbox',
                                                          'decoder-bbox-increment-quality', 'decoder-bbox-increment-encoder-ffn',
-                                                         'decoder-bbox-increment-encoder'),
+                                                         'decoder-bbox-increment-encoder',
+                                                         'decoder-bbox-increment-encoder-only'),
                         default='frozen')
     parser.add_argument('--discovery-scoring', choices=('hierarchical', 'focal'), default='hierarchical')
     parser.add_argument('--discovery-filter-teacher-old-pseudo', action='store_true',
