@@ -197,6 +197,13 @@ def configure_run(args):
                                   and args.batch_size == 2 and getattr(args, 'world_size', 1) == 1):
         raise ValueError('Teacher old-box pseudo filter requires the 1x2 M discovery Task 2 panel run')
     l2_fast = getattr(args, 'l2_fast_subset', '')
+    confirm = getattr(args, 'l2_confirm_seal', None)
+    if confirm and not (panels and args.full_10plus3 and args.owod_discovery
+                        and args.owod_stage == 1 and args.owod_phase in ('increment', 'finetune')
+                        and args.batch_size == 2 and getattr(args, 'world_size', 1) == 1
+                        and not (l2_fast or drop8 or old_pseudo_filter or args.start_epoch)
+                        and (args.owod_phase == 'increment' or args.disable_finetune_pseudo_unknown)):
+        raise ValueError('L2-Confirm requires the 1x2 Task 2 discovery panels, 10+3 and no finetune pseudo-unknowns')
     if l2_fast and not (panels and args.full_10plus3 and args.owod_discovery
                         and args.owod_stage == 1 and args.owod_phase in ('increment', 'finetune')
                         and args.batch_size == 2 and getattr(args, 'world_size', 1) == 1):
@@ -360,6 +367,8 @@ def configure_run(args):
         allowed_loc = ('decoder-bbox',) if stage else ('frozen',)
         if l2_fast and stage == 1:
             allowed_loc += ('decoder-bbox-increment-encoder', 'decoder-bbox-increment-encoder-only')
+        elif confirm:
+            allowed_loc += ('decoder-bbox-increment-encoder',)
         expected_tuple = (args.epochs, args.epochs, args.epochs) if l2_fast else (epochs, 8 if increment_drop8 else epochs, epochs)
         if (not args.owod_manifest or stage not in range(4) or args.owod_recipe != 'ow-detr-paper'
                 or not args.owod_discovery or not args.graph_routed_adapter or instance_mode != 'matched'
@@ -458,8 +467,12 @@ def configure_run(args):
     if not args.owod_manifest or args.owod_stage is None:
         raise ValueError('OWOD experiments require an author-release manifest and stage')
     if panels:
-        from tools.owod.training_panels import DINO, panel_files
-        manifest, files = panel_files(Path(args.owod_manifest), panels, args.owod_stage)
+        from tools.owod.screening_data import experiment_files
+        from tools.owod.training_panels import DINO
+        manifest, files = experiment_files(args, args.owod_stage)
+        if confirm:
+            args.l2_confirm_seal_sha256 = confirm[1]
+            args.l2_confirm_subset_sha256 = manifest['l2_confirm_subset_sha256']
         if manifest['protocol'] == 'm-owodb' and args.owod_discovery and args.owod_stage == 0:
             raise ValueError('M discovery must reuse the archived Task 1 checkpoint')
         args.owod_screening_sha256 = panels[1]
@@ -482,6 +495,8 @@ def configure_run(args):
     if l2_fast:
         spec_path = Path(l2_fast).resolve()
         spec = read_json(spec_path)
+        if spec.get('kind') == 'l2_confirm_task2':
+            raise ValueError('L2-Confirm requires --l2-confirm-seal')
         if spec.get('parent_panel_sha256') != panels[1] or spec.get('paper_comparable') is not False:
             raise ValueError('L2-Fast subset must match the sealed training-panels SHA-256')
         for key in ('increment_train', 'known'):
@@ -499,6 +514,8 @@ def configure_run(args):
         args.l2_fast_subset_sha256 = file_sha256(spec_path)
     for field, expected in [('train_ann', expected_train), ('val_ann', expected_val)]:
         supplied = getattr(args, field, '')
+        if confirm and supplied and Path(supplied).resolve() != expected.resolve():
+            raise ValueError(f'L2-Confirm cannot override the sealed {field}')
         if supplied and file_sha256(Path(supplied)) != file_sha256(expected):
             raise ValueError(f'{field} does not match the official {phase} phase; {RETIRED_MESSAGE}')
         setattr(args, field, str(expected))
@@ -695,6 +712,13 @@ def validate_checkpoint(args, checkpoint, resume=False):
         return
     saved = checkpoint.get('args')
     panels = getattr(args, 'training_panels', None)
+    # Enter the subset once from the verified Task 1 parent, including S's panel chain.
+    for field in ('l2_confirm_seal_sha256', 'l2_confirm_subset_sha256'):
+        expected = getattr(args, field, None)
+        if expected is not None and not resume and args.owod_stage == 1 and args.owod_phase == 'increment':
+            expected = None
+        if getattr(saved, field, None) != expected:
+            raise ValueError(f'Cannot mix L2-Confirm checkpoints or change {field}')
     archived_parent = bool(panels and not resume and args.owod_discovery and args.owod_protocol == 'm-owodb'
                            and args.owod_stage == 1 and args.owod_phase == 'increment')
     if archived_parent:

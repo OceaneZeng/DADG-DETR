@@ -1,4 +1,4 @@
-"""Seal the paired L2-Confirm Task 2 data on CPU. No image or test file access."""
+"""Seal and load the paired L2-Confirm Task 2 data. No image or test file access."""
 from __future__ import annotations
 
 import argparse
@@ -13,8 +13,65 @@ from tools.owod.training_panels import (KIND, MANIFESTS, SCOPE, identity_groups,
                                         source_manifest, verified, write_once)
 
 PANEL_SHA256 = '853393c45fdefb78c9e280d097a2ecbd9b44f5ec760218d1b285f696d1f2c599'
+V2_SHA256 = '467abf3e84d655490f4a8469bcfcbfa6eab5e064aac539f1cedbdf32ba79d19b'
 SEED, MIN_IMAGES = 42, 30
 BUDGET = {'known': 1500, 'increment_train': 8000}
+
+
+def confirm_files(args, stage):
+    """Resolve only the sealed training roles and released-class holdout, never the proxy."""
+    panel, panel_sha = args.training_panels
+    seal, seal_sha = args.l2_confirm_seal
+    if panel_sha != PANEL_SHA256 or seal_sha != V2_SHA256 or stage not in (0, 1):
+        raise ValueError('Expected the pinned L2-Confirm v2 and parent training-panel seals')
+    parent = parent_seal(panel)
+    report = read_json(verified(seal, seal_sha))
+    doc = source_manifest(Path(args.owod_manifest))
+    tag = doc['protocol']
+    entry = parent['protocols'][tag][stage]
+    panel_root = Path(panel).resolve().parent
+    if stage == 0:
+        # Instance transfer still draws its bank from the original Task 1 parent.
+        meta = entry['files']['increment_train']
+        return doc, {'increment_train': verified(panel_root / meta['path'], meta['sha256'])}
+
+    ref = report['protocols'][tag]
+    path = verified(Path(seal).resolve().parent / ref['path'], ref['sha256'])
+    spec = read_json(path)
+    common = dict(**SCOPE, kind='l2_confirm_task2', version=2, seed=SEED, stage=1,
+                  parent_panel_sha256=panel_sha)
+    sizes = dict(BUDGET, train=entry['sizes']['train'])
+    if (any(data.get(k) != v for data in (report, spec) for k, v in common.items())
+            or spec['protocol'] != tag or spec['parent_manifest_sha256'] != MANIFESTS[tag]
+            or spec['parent_files'] != {k: entry['files'][k] for k in sizes}
+            or spec['sizes'] != sizes or ref['sizes'] != sizes
+            or spec['sha256']['train'] != entry['files']['train']['sha256']):
+        raise ValueError('L2-Confirm subset differs from the sealed protocol or memory')
+
+    record = doc['stages'][stage]
+    files, seen = {}, set()
+    for role, count in sizes.items():
+        meta = entry['files'][role]
+        source = verified(panel_root / meta['path'], meta['sha256'])
+        files[role] = verified(path.parent / spec['files'][role], spec['sha256'][role])
+        payload = read_json(files[role])
+        order = [im['owod_source_id'] for im in payload['images']]
+        ids = set(order)
+        classes = record['classes' if role == 'increment_train' else 'active_classes']
+        _validate_payload(payload, set(classes), order, f'{tag}/{role}')
+        if (len(ids) != count or split_digest(order) != spec['source_order_sha256'][role]
+                or ids & seen):
+            raise ValueError(f'Invalid L2-Confirm membership or order for {role}')
+        seen.update(ids)
+        if role == 'known':
+            if sorted(ids) != spec['heldout_source_ids'] or not ids <= source_ids(read_json(source)):
+                raise ValueError('L2-Confirm validation outside the sealed known panel')
+            doc['evaluation'].update(known_only_screening=True, test_split='training_source_known',
+                                     image_source_ids=order, duplicate_test_entries=0)
+        elif not ids <= (set(record['sources'][role][2]) - set(entry['removed'][role])):
+            raise ValueError(f'L2-Confirm {role} outside the sealed training panel')
+    doc['l2_confirm_subset_sha256'] = ref['sha256']
+    return doc, files
 
 
 def ordinary(ann):
@@ -38,13 +95,18 @@ def coverage(payload, classes, eligible):
             for c in classes]
 
 
-def inputs(seal):
+def parent_seal(seal):
     spec = read_json(verified(seal, PANEL_SHA256))
     if (spec['kind'] != KIND or spec['manifest_sha256'] != MANIFESTS or spec['seed'] != SEED
             or any(spec[k] != v for k, v in SCOPE.items())
             or any(spec['isolation'][k] for k in ('identity_overlap', 'sha256_overlap',
                                                   'calibration_overlap', 'memory_overlap'))):
         raise ValueError('Expected the verified training-only panel seal')
+    return spec
+
+
+def inputs(seal):
+    spec = parent_seal(seal)
     inventories, panels = {}, {}
     tests, memory, held = set(), set(), set()
     for tag in MANIFESTS:

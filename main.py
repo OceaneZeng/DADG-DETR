@@ -216,6 +216,8 @@ def get_args_parser():
     parser.add_argument('--discovery-filter-teacher-old-iou', type=float, default=0.3)
     parser.add_argument('--l2-fast-subset', default='',
                         help='JSON file pinning subsampled Task 2 increment_train/known annotations derived from sealed training panels')
+    parser.add_argument('--l2-confirm-seal', nargs=2, metavar=('SEAL', 'SHA256'), default=argparse.SUPPRESS,
+                        help='Joint M/S v2 seal for Task 2 on training panels (8000 increment, 1500 known, full memory, 10+3)')
     parser.add_argument('--task2-protected-refill', action='store_true',
                         help='Use one repeated Previous detection slot for unknown discovery in Task 2 finetune evaluation')
     parser.add_argument('--task2-refill-same-class-overlap', action='store_true',

@@ -179,6 +179,10 @@ def screening_files(manifest_path, spec_path, stage):
 
 
 def experiment_files(args, stage):
+    if getattr(args, 'l2_confirm_seal', None):
+        # Graph sketches, promotion and instance queries must use the same 8k as SGD.
+        from tools.owod.l2_confirm import confirm_files
+        return confirm_files(args, stage)
     if getattr(args, 'training_panels', None):
         from tools.owod.training_panels import panel_files
         return panel_files(Path(args.owod_manifest), args.training_panels, stage)
