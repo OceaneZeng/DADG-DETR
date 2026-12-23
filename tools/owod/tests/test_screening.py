@@ -12,6 +12,16 @@ from tools.owod.run_server_experiment import VARIANTS
 from tools.owod.strict_setting import validate_checkpoint
 
 
+def test_l2_confirm_coverage_counts_distinct_eligible_images():
+    images = [dict(id=i, owod_source_id=str(i)) for i in range(10)]
+    annotations = [dict(image_id=i, category_id=c, bbox=[0, 0, 2, 2], difficult=i == 4)
+                   for c, ids in [(1, [0, 0, 1, 2, 3, 4]), (2, [2, 5])] for i in ids]
+    payload = dict(images=images, annotations=annotations)
+    # Only two images contain class 2. Image 2 counts for both classes.
+    selected = data.select_images(payload, 4, [1, 2], 42, excluded={'3'}, min_per_class=3)
+    assert selected == {'0', '1', '2', '5'}
+
+
 @pytest.fixture
 def source(tmp_path, monkeypatch):
     """Overlapping official-task identities, disjoint current class labels."""

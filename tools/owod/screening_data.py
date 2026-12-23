@@ -19,8 +19,10 @@ def source_ids(payload):
     return {image['owod_source_id'] for image in payload['images']}
 
 
-def select_images(payload, count, classes, seed, excluded=()):
-    """Deterministic class coverage followed by seeded hash order, no test GT."""
+def select_images(payload, count, classes, seed, excluded=(), *, min_per_class=1):
+    """Reserve distinct images per class up to availability, then fill in hash order."""
+    if min_per_class < 1:
+        raise ValueError('At least one image per class is required')
     images = {image['id']: image['owod_source_id'] for image in payload['images']}
     labels = defaultdict(set)
     for ann in payload['annotations']:
@@ -32,12 +34,18 @@ def select_images(payload, count, classes, seed, excluded=()):
         raise ValueError(f'Screen image budget {count} must be between {len(classes)} and {len(order)}')
     selected = set()
     for category in classes:
-        if any(category in labels[name] for name in selected):
-            continue
-        candidate = next((name for name in order if category in labels[name]), None)
-        if candidate is None:
+        covered = sum(category in labels[name] for name in selected)
+        if covered < min_per_class:
+            for name in order:
+                if name not in selected and category in labels[name]:
+                    selected.add(name)
+                    covered += 1
+                    if covered == min_per_class:
+                        break
+        if not covered:
             raise ValueError(f'No eligible screening image for class {category}')
-        selected.add(candidate)
+        if len(selected) > count:
+            raise ValueError('Class coverage exceeds the screening image budget')
     for name in order:
         if len(selected) == count:
             break
